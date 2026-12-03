@@ -6,7 +6,13 @@ import path from "path"
 // 保留：视觉过滤、上下文过滤、会话粘性、失败冷却 + 换模型、gzip 请求体解压。
 // 可选配置：项目 .opencode/free-rotate.json 或 ~/.config/opencode/free-rotate.json，
 // 只读 autoModelID / shortCooldownMs / freeLimitCooldownMs / retryDelayMs /
-// contextReserve / catalogTtlMs / explore / prefer / exclude；tiers 等旧字段忽略。
+// contextReserve / catalogTtlMs / explore / prefer / exclude / contextLimit / outputLimit；
+// tiers 等旧字段忽略。
+//
+// 虚拟模型上报给 OpenCode 的窗口不是固定的：取"当前可用"（目录内且未冷却）模型的最大值，
+// 再被 contextLimit / outputLimit 封顶；没有可用模型时直接用这两个上限。
+// OpenCode 用它决定何时压缩上下文，所以池子一变（目录刷新、冷却开始/到期）就
+// ctx.model.reload() 让 OpenCode 重放 transform —— 且只在值真的变了时才 reload。
 
 const DEFAULTS = {
   autoModelID: "free-rotate",
@@ -18,6 +24,8 @@ const DEFAULTS = {
   explore: 0.1,
   prefer: [],
   exclude: [],
+  contextLimit: 1_048_576,
+  outputLimit: 131_072,
 }
 
 // 粗略 token 估算：中日韩字符约 1.5 字符/token，其余约 4 字符/token。
@@ -272,6 +280,26 @@ export const isFreeModel = (m, autoModelID, exclude) =>
   m.cost.length > 0 &&
   m.cost.every((c) => c?.input === 0 && c?.output === 0 && c?.cache?.read === 0 && c?.cache?.write === 0)
 
+// 虚拟模型上报给 OpenCode 的窗口：取"当前可用"（目录内、未冷却）模型的最大值，
+// 再被用户配置的上限封顶；一个可用模型都没有时直接用上限，不编造数字。
+// 必须同步且便宜：它在 model.transform 回调里被调用，OpenCode 每次 rebuild 都会重放。
+export function effectiveLimit(catalog, cooldown, now = Date.now(), limits = {}) {
+  const cap = (v, fallback) => (Number.isFinite(v) && v > 0 ? v : fallback)
+  const contextLimit = cap(limits.context, DEFAULTS.contextLimit)
+  const outputLimit = cap(limits.output, DEFAULTS.outputLimit)
+  let maxContext = 0
+  let maxOutput = 0
+  for (const m of catalog ?? []) {
+    if (cooldown?.get(m.id)?.until > now) continue
+    if (m.context > maxContext) maxContext = m.context
+    if (m.output > maxOutput) maxOutput = m.output
+  }
+  return {
+    context: maxContext > 0 ? Math.min(maxContext, contextLimit) : contextLimit,
+    output: maxOutput > 0 ? Math.min(maxOutput, outputLimit) : outputLimit,
+  }
+}
+
 export default {
   id: "local.free-rotate",
   async setup(ctx) {
@@ -310,6 +338,8 @@ export default {
       explore: userCfg.explore ?? DEFAULTS.explore,
       prefer: Array.isArray(userCfg.prefer) ? userCfg.prefer : DEFAULTS.prefer,
       exclude: Array.isArray(userCfg.exclude) ? userCfg.exclude : DEFAULTS.exclude,
+      contextLimit: userCfg.contextLimit ?? DEFAULTS.contextLimit,
+      outputLimit: userCfg.outputLimit ?? DEFAULTS.outputLimit,
     }
 
     const log = (msg) => {
@@ -317,6 +347,56 @@ export default {
         // 日志不含请求体、请求头、session ID 或用户配置值；错误信息先脱敏。
         fs.appendFileSync(logFile, `${new Date().toISOString()} pid=${process.pid} ${redactSecrets(msg)}\n`, { mode: 0o600 })
       } catch {}
+    }
+
+    // ---- 免费池：运行时从 OpenCode 模型目录过滤，不再依赖每日同步 ----
+    // 目录与冷却状态必须在 model.transform 之前声明：回调可能被同步调用，
+    // 回调里读到的必须是已初始化的值（否则 TDZ ReferenceError，模型根本注册不上）。
+    let catalog = null
+    let catalogAt = 0
+    const bustCatalog = () => {
+      catalog = null
+      catalogAt = 0
+    }
+
+    // ---- 冷却：从独立文件恢复；多进程共享该文件，每次写入前重新读取并合并 ----
+    const cooldown = readCooldowns(cooldownFile)
+    let cooldownAt = Date.now()
+    const refreshCooldowns = (now, force = false) => {
+      if (!force && now - cooldownAt < COOLDOWN_REFRESH_MS) return
+      cooldownAt = now
+      for (const [model, rec] of readCooldowns(cooldownFile, now)) {
+        const cur = cooldown.get(model)
+        if (!cur || cur.until < rec.until) cooldown.set(model, rec)
+      }
+      for (const [model, rec] of cooldown) if (!(rec?.until > now)) cooldown.delete(model)
+    }
+
+    // ---- 虚拟模型窗口：跟随"当前可用"的免费池 ----
+    // transform 回调是同步的，不能在里面 await：回调只读这里的内存状态，
+    // 状态一变就由 syncLimit 触发 ctx.model.reload()，OpenCode 会重放回调。
+    const computeLimit = () => effectiveLimit(catalog, cooldown, Date.now(), cfg)
+    let replayed = null // 最近一次回调真正写进注册表的值
+    let replaySeq = 0 // 回调每执行一次 +1，用来确认 reload 是否真的触发了重放
+    let reloading = false
+    let ready = false // transform 注册完成后才开始同步
+    const sameLimit = (a, b) => a && b && a.context === b.context && a.output === b.output
+    const syncLimit = () => {
+      if (!ready || reloading || typeof ctx.model?.reload !== "function") return
+      const next = computeLimit()
+      if (sameLimit(next, replayed)) return
+      reloading = true
+      const seqBefore = replaySeq
+      log(`LIMIT_RELOAD context=${next.context} output=${next.output}`)
+      Promise.resolve()
+        .then(() => ctx.model.reload())
+        .catch((e) => log(`RELOAD_ERROR ${e?.message ?? e}`))
+        .finally(() => {
+          reloading = false
+          // 只有这次 reload 真的重放了回调、且状态在途中有变，才再来一次；
+          // reload 没触发重放时直接停，避免成环。
+          if (replaySeq > seqBefore && !sameLimit(computeLimit(), replayed)) syncLimit()
+        })
     }
 
     // Register an opt-in alias only when the provider is available; never alter the default.
@@ -346,16 +426,14 @@ export default {
             model.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
             model.status = "active"
             model.enabled = true
-            // 动态匹配免费池中最大可用上下文和输出上限，不再硬编码 200k
-            const freeModelsForLimit = catalog || []
-            const maxCtx = freeModelsForLimit.reduce((max, x) => Math.max(max, x.context ?? 0), 0)
-            const maxOut = freeModelsForLimit.reduce((max, x) => Math.max(max, x.output ?? 0), 0)
-            model.limit = {
-              context: maxCtx > 0 ? maxCtx : 1_048_576,
-              output: maxOut > 0 ? maxOut : 131_072,
-            }
+            // 取当前可用池的最大窗口，被 contextLimit / outputLimit 封顶；没有可用模型时用上限。
+            // 必须同步且便宜：OpenCode 每次 rebuild 都会重放这里。
+            model.limit = computeLimit()
+            replaySeq++
+            replayed = { ...model.limit }
           })
         })
+        ready = true
         if (skipped) log(`REGISTER_SKIP ${skipped}`)
         else log(`REGISTER_OK ${cfg.autoModelID}`)
       } catch (e) {
@@ -363,13 +441,6 @@ export default {
       }
     }
 
-    // ---- 免费池：运行时从 OpenCode 模型目录过滤，不再依赖每日同步 ----
-    let catalog = null
-    let catalogAt = 0
-    const bustCatalog = () => {
-      catalog = null
-      catalogAt = 0
-    }
     const getFreeModels = async () => {
       if (catalog && Date.now() - catalogAt < cfg.catalogTtlMs) return catalog
       let list
@@ -400,7 +471,21 @@ export default {
         }))
       catalogAt = Date.now()
       log(`CATALOG free=${catalog.length} [${catalog.map((m) => m.id).join(",")}]`)
+      syncLimit() // 目录变了，上报窗口可能也要跟着变
       return catalog
+    }
+
+    // 目录变更：立即刷新目录并同步窗口。防抖是因为我们自己的 reload 也会触发
+    // model.updated；刷新后窗口不变就不会再 reload，成环即止。
+    let refreshTimer = null
+    const scheduleCatalogRefresh = (delay = 200) => {
+      clearTimeout(refreshTimer)
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null
+        bustCatalog()
+        void getFreeModels()
+      }, delay)
+      refreshTimer.unref?.()
     }
 
     // 目录变更时失效缓存；订阅失败则退回 TTL。
@@ -408,23 +493,41 @@ export default {
     try {
       controller = new AbortController()
       void (async () => {
-        for await (const _ of ctx.event.subscribe({ types: ["model.updated"], signal: controller.signal })) bustCatalog()
+        for await (const _ of ctx.event.subscribe({ types: ["model.updated"], signal: controller.signal })) {
+          scheduleCatalogRefresh()
+        }
       })().catch(() => {})
     } catch {}
 
-    // ---- 状态：内存中的冷却 / 会话粘性 / 进行中的请求 ----
-    // 冷却从独立文件恢复；多进程共享该文件，每次写入前重新读取并合并。
-    const cooldown = readCooldowns(cooldownFile)
-    let cooldownAt = Date.now()
-    const refreshCooldowns = (now) => {
-      if (now - cooldownAt < COOLDOWN_REFRESH_MS) return
-      cooldownAt = now
-      for (const [model, rec] of readCooldowns(cooldownFile, now)) {
-        const cur = cooldown.get(model)
-        if (!cur || cur.until < rec.until) cooldown.set(model, rec)
-      }
-      for (const [model, rec] of cooldown) if (!(rec?.until > now)) cooldown.delete(model)
+    // 冷却到期：到点重新读一次，让上报窗口及时恢复，而不是等下一次请求。
+    let expiryTimer = null
+    const scheduleExpiry = () => {
+      clearTimeout(expiryTimer)
+      expiryTimer = null
+      const now = Date.now()
+      let earliest = Infinity
+      for (const rec of cooldown.values()) if (rec?.until > now && rec.until < earliest) earliest = rec.until
+      if (!Number.isFinite(earliest)) return
+      expiryTimer = setTimeout(
+        () => {
+          expiryTimer = null
+          refreshCooldowns(Date.now(), true)
+          scheduleExpiry()
+          syncLimit()
+        },
+        Math.min(earliest - now + 50, 2_000_000_000),
+      )
+      expiryTimer.unref?.()
     }
+    const cooldownsChanged = () => {
+      scheduleExpiry()
+      syncLimit()
+    }
+
+    // 启动时先拉一次目录，让第一次列模型就上报真实窗口而不是兜底值。
+    await getFreeModels()
+
+    // ---- 状态：会话粘性 / 进行中的请求 ----
     const sticky = new Map() // sessionID -> { model, at }
     const pending = new Map() // `${sessionID}:${kind}` -> [{ model, reqId, done, ok, at }]
     // 已分配过模型的会话：重试时不探索，确定性选下一个最优
@@ -511,10 +614,12 @@ export default {
         log(`COOLDOWN_PERSIST_ERROR ${e?.message ?? e}`)
       }
       log(`COOLDOWN ${model} until ${new Date(until).toISOString()} (${reason})`)
+      cooldownsChanged() // 可用池变小，上报窗口可能也要随之下降
     }
 
+    const bootLimit = computeLimit()
     log(
-      `loaded: catalog=runtime(ctx.model.list) prefer=${cfg.prefer.length} exclude=${cfg.exclude.length} cooldown={persisted:${cooldown.size}}`,
+      `loaded: catalog=runtime(ctx.model.list) free=${catalog?.length ?? "?"} limit=${bootLimit.context}/${bootLimit.output} prefer=${cfg.prefer.length} exclude=${cfg.exclude.length} cooldown={persisted:${cooldown.size}}`,
     )
 
     await ctx.session.hook(
@@ -542,6 +647,7 @@ export default {
         const req = event.request
         const now = Date.now()
         refreshCooldowns(now)
+        syncLimit() // 定时器被挂起时，冷却过期只能靠请求路径发现
         sweepMemory({ pending, sticky, assigned }, now)
         const hasImage = messageHasImage(body.messages)
         const need = estimateTokens(body.messages)
@@ -668,6 +774,8 @@ export default {
     )
 
     return () => {
+      clearTimeout(refreshTimer)
+      clearTimeout(expiryTimer)
       try {
         controller?.abort()
       } catch {}

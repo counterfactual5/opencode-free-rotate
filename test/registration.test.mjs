@@ -11,7 +11,7 @@ import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 const pluginPath = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "index.js")).href
-const { default: plugin, isFreeModel, redactSecrets, resolveXdg } = await import(pluginPath)
+const { default: plugin, isFreeModel, redactSecrets, resolveXdg, effectiveLimit } = await import(pluginPath)
 
 const NULL_COST = () => [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
 const model = (id, extra = {}) => ({
@@ -420,12 +420,13 @@ test("请求安全：非 POST、非虚拟模型、坏 JSON 都不改写请求", 
 test("XDG 与日志：不写全局 config、不记录 session/偏好、错误信息脱敏", async (t) => {
   const globalConfig = JSON.stringify({ prefer: ["private-prefer-model"], autoModelID: "free-rotate" })
   const env = isolate(t, { globalConfig, models: [] })
-  const live = await env.start()
 
+  // 目录在 setup 时就会拉一次；让它在启动阶段直接抛错，覆盖"错误信息必须脱敏"的路径。
   const secret = "sk-live-abcdefghijklmnop"
   env.ctx.model.list = async () => {
     throw new Error(`Authorization: Bearer ${secret} api_key=also-secret token=hidden`)
   }
+  const live = await env.start()
   const result = await request(live.hooks, { sessionID: "private-session-id", body: { model: "free-rotate", messages: [] } })
   assert.equal(result.body.model, "free-rotate")
 
@@ -452,5 +453,119 @@ test("XDG 与日志：不写全局 config、不记录 session/偏好、错误信
   const redacted = redactSecrets(`Bearer ${secret} api_key=abc123 password: hunter2 sk-zzzzzzzzzzzz`)
   assert.doesNotMatch(redacted, new RegExp(secret))
   assert.doesNotMatch(redacted, /abc123|hunter2|sk-zzzzzzzzzzzz/)
+  await live.dispose?.()
+})
+
+const waitFor = async (fn, ms = 2_000) => {
+  const start = Date.now()
+  while (!fn() && Date.now() - start < ms) await new Promise((r) => setTimeout(r, 10))
+}
+
+test("窗口上限：取可用池最大值并封顶，没有可用模型时用配置上限", () => {
+  const catalog = [
+    { id: "big", context: 1_000_000, output: 64_000 },
+    { id: "small", context: 200_000, output: 8_000 },
+    { id: "unknown", context: null, output: null },
+  ]
+  const caps = { context: 1_048_576, output: 131_072 }
+  const cooling = new Map([["big", { until: 2_000 }]])
+
+  // 默认：池子里最大的窗口
+  assert.deepEqual(effectiveLimit(catalog, new Map(), 1_000, caps), { context: 1_000_000, output: 64_000 })
+  // 1M 模型冷却中 → 用当前可用的最大上下文
+  assert.deepEqual(effectiveLimit(catalog, cooling, 1_000, caps), { context: 200_000, output: 8_000 })
+  // 冷却到期 → 恢复
+  assert.deepEqual(effectiveLimit(catalog, cooling, 2_001, caps), { context: 1_000_000, output: 64_000 })
+  // 用户上限封顶
+  assert.deepEqual(effectiveLimit(catalog, new Map(), 1_000, { context: 500_000, output: 32_000 }), {
+    context: 500_000,
+    output: 32_000,
+  })
+  // 没有可用模型（目录空 / 全部冷却 / 目录未知）→ 直接用上限，不编造数字
+  const noModels = { context: 700_000, output: 16_000 }
+  assert.deepEqual(effectiveLimit([], new Map(), 1_000, noModels), noModels)
+  assert.deepEqual(effectiveLimit(null, new Map(), 1_000, noModels), noModels)
+  const allCooling = new Map([["big", { until: 9_999 }], ["small", { until: 9_999 }]])
+  assert.deepEqual(effectiveLimit(catalog, allCooling, 1_000, noModels), noModels)
+  // 非法上限回退到默认
+  assert.deepEqual(effectiveLimit(catalog, new Map(), 1_000, { context: "x", output: -1 }), {
+    context: 1_000_000,
+    output: 64_000,
+  })
+})
+
+test("注册：transform 回调在 setup 期间被同步调用也不崩（TDZ 回归）", async (t) => {
+  const updates = []
+  const editor = {
+    provider: { get: () => ({ provider: { id: "opencode" }, models: new Map() }) },
+    get: () => undefined,
+    update: (_providerID, _modelID, fn) => {
+      const draft = {}
+      fn(draft)
+      updates.push(draft)
+    },
+  }
+  // 真实实现可能在 await 期间同步调用回调；此时目录还没拉取，必须安全回退到上限。
+  const env = isolate(t, {
+    models: [model("big-free", { limit: { context: 1_000_000, output: 64_000 } })],
+    transform: async (callback) => callback(editor),
+  })
+  const live = await env.start()
+  assert.equal(updates.length, 1)
+  assert.deepEqual(updates[0].limit, { context: 1_048_576, output: 131_072 })
+  const log = fs.readFileSync(path.join(env.stateDir, "free-rotate.log"), "utf8")
+  assert.doesNotMatch(log, /REGISTER_ERROR/)
+  assert.match(log, /REGISTER_OK/)
+  await live.dispose?.()
+})
+
+test("窗口：上报值跟随可用池变化，且只在变化时才 reload", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["big-free", "small-free"], shortCooldownMs: 300 },
+    models: [
+      model("big-free", { limit: { context: 1_000_000, output: 64_000 } }),
+      model("small-free", { limit: { context: 200_000, output: 8_000 } }),
+    ],
+  })
+  const drafts = []
+  const editor = {
+    provider: { get: () => ({ provider: { id: "opencode" }, models: new Map() }) },
+    get: () => undefined,
+    update: (_providerID, _modelID, fn) => {
+      const draft = {}
+      fn(draft)
+      drafts.push(draft.limit)
+    },
+  }
+  let reloads = 0
+  // 模拟 OpenCode：reload() 重放所有 transform 回调。
+  env.ctx.model.reload = async () => {
+    reloads++
+    for (const cb of env.transformCalls) cb(editor)
+  }
+  const live = await env.start()
+  await waitFor(() => reloads === 1)
+  assert.equal(reloads, 1) // 启动拉目录后同步了一次窗口
+  assert.deepEqual(drafts.at(-1), { context: 1_000_000, output: 64_000 })
+
+  // 窗口没变的请求不应触发 reload
+  const first = await request(live.hooks, { sessionID: "w1" })
+  assert.equal(first.body.model, "big-free")
+  await respond(live.hooks, { sessionID: "w1" })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(reloads, 1)
+
+  // big-free 429 → 窗口降到当前可用的最大上下文，并 reload
+  const second = await request(live.hooks, { sessionID: "w2" })
+  assert.equal(second.body.model, "big-free")
+  await respond(live.hooks, { sessionID: "w2", status: 429, body: "slow down" })
+  await waitFor(() => reloads === 2)
+  assert.equal(reloads, 2)
+  assert.deepEqual(drafts.at(-1), { context: 200_000, output: 8_000 })
+
+  // 冷却到期（定时器）→ 窗口恢复并 reload
+  await waitFor(() => reloads === 3)
+  assert.equal(reloads, 3)
+  assert.deepEqual(drafts.at(-1), { context: 1_000_000, output: 64_000 })
   await live.dispose?.()
 })
