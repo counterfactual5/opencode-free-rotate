@@ -346,7 +346,14 @@ export default {
             model.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
             model.status = "active"
             model.enabled = true
-            model.limit = { context: 200_000, output: 32_000 }
+            // 动态匹配免费池中最大可用上下文和输出上限，不再硬编码 200k
+            const freeModelsForLimit = catalog || []
+            const maxCtx = freeModelsForLimit.reduce((max, x) => Math.max(max, x.context ?? 0), 0)
+            const maxOut = freeModelsForLimit.reduce((max, x) => Math.max(max, x.output ?? 0), 0)
+            model.limit = {
+              context: maxCtx > 0 ? maxCtx : 1_048_576,
+              output: maxOut > 0 ? maxOut : 131_072,
+            }
           })
         })
         if (skipped) log(`REGISTER_SKIP ${skipped}`)

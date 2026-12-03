@@ -175,7 +175,7 @@ test("注册：V2 model.transform 注册 opencode/free-rotate，不修改默认�
   assert.deepEqual(draft.variants, [])
   assert.equal(typeof draft.time.released, "number")
   assert.deepEqual(draft.cost, [{ input: 0, output: 0, cache: { read: 0, write: 0 } }])
-  assert.deepEqual(draft.limit, { context: 200_000, output: 32_000 })
+  assert.deepEqual(draft.limit, { context: 1048576, output: 131072 })
   assert.equal(defaultTouched, false)
 
   // provider 不存在时不应创建别名（避免注册到不可用 provider）。
