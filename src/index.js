@@ -6,41 +6,7 @@ import path from "path"
 // 保留：视觉过滤、上下文过滤、会话粘性、失败冷却 + 换模型、gzip 请求体解压。
 // 可选配置：项目 .opencode/free-rotate.json 或 ~/.config/opencode/free-rotate.json，
 // 只读 autoModelID / shortCooldownMs / freeLimitCooldownMs / retryDelayMs /
-// contextReserve / catalogTtlMs / explore / prefer / exclude / contextLimit；
-// tiers 等旧字段忽略。
-//
-// 虚拟模型上报给 OpenCode 的 context 窗口是动态的：取"当前可用"（目录内且未冷却）模型的
-// 最大值，再被 contextLimit 封顶；没有可用模型时用 contextLimit。单次请求的输出上限
-// 不单独上报/维护——直接 clamp 到所选模型自己的 output，所以这里不再有 outputLimit。
-// OpenCode 用 context 决定何时压缩，池子一变（目录刷新、冷却开始/到期）就
-// ctx.model.reload() 让 OpenCode 重放 transform —— 且只在值真的变了时才 reload。
-//
-// 文件结构：text.js 纯工具（token/脱敏/XDG），catalog.js 免费池与冷却持久化，
-// 本文件是插件入口：读配置、注册 transform、接三个 session hook。
-
-import {
-  countTokens,
-  estimateTokens,
-  messageHasImage,
-  nextUtcMidnight,
-  parseRetryAfter,
-  errorRetryAfter,
-  resolveXdg,
-  redactSecrets,
-} from "./text.js"
-import {
-  COOLDOWN_FILE,
-  COOLDOWN_REFRESH_MS_EXPORT,
-  isFreeModel,
-  effectiveContext,
-  readCooldowns,
-  writeCooldown,
-  sweepMemory,
-} from "./catalog.js"
-
-// 供测试与外部复用（全部经本入口导出，保持 package.json 的 exports 不变）。
-export { countTokens, estimateTokens, resolveXdg, redactSecrets }
-export { isFreeModel, effectiveContext, readCooldowns, writeCooldown, sweepMemory }
+// contextReserve / catalogTtlMs / explore / prefer / exclude；tiers 等旧字段忽略。
 
 const DEFAULTS = {
   autoModelID: "free-rotate",
@@ -52,8 +18,259 @@ const DEFAULTS = {
   explore: 0.1,
   prefer: [],
   exclude: [],
-  contextLimit: 1_048_576,
 }
+
+// 粗略 token 估算：中日韩字符约 1.5 字符/token，其余约 4 字符/token。
+export function countTokens(text) {
+  if (!text) return 0
+  let cjk = 0
+  for (const ch of text) {
+    const c = ch.codePointAt(0)
+    if ((c >= 0x3000 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af) || (c >= 0xf900 && c <= 0xfaff)) cjk++
+  }
+  return Math.ceil(cjk / 1.5 + (text.length - cjk) / 4)
+}
+
+// 图片/附件按真实数量级估算：3000 字符（约 750 token）远低于实际值，会把
+// 大图请求放过小上下文窗口。取保守上限，宁可提前过滤也不超限。
+const IMAGE_TOKEN_ESTIMATE = 4_000
+const IMAGE_INPUT_TYPES = new Set(["image", "image_url", "input_image", "input_image_url"])
+const TEXT_INPUT_TYPES = new Set(["text", "input_text", "output_text", "tool_call", "tool_result"])
+
+const partMime = (part) =>
+  String(part?.mime ?? part?.mime_type ?? part?.mimeType ?? part?.media_type ?? part?.mediaType ?? "").toLowerCase()
+
+const partIsImage = (part) => {
+  const type = String(part?.type ?? "").toLowerCase()
+  if (IMAGE_INPUT_TYPES.has(type)) return true
+  if (part?.image_url || part?.input_image) return true
+  return partMime(part).startsWith("image/")
+}
+
+// 无法确认是纯文本的附件一律按需要视觉/多模态处理（fail closed）：
+// - type:"file" + image/* 或未知 mime；
+// - 音频/视频/文件引用等已知二进制字段；
+// - 未知 type 但带附件载荷。
+const partNeedsVision = (part) => {
+  if (partIsImage(part)) return true
+  const type = String(part?.type ?? "").toLowerCase()
+  const mime = partMime(part)
+  if (mime && !mime.startsWith("text/")) return true
+  // 文件/附件：只有明确 text/* 才当作纯文本，其余（含 mime 缺失）按需要视觉处理。
+  if (type === "file" || type === "attachment" || type === "input_file") return !mime.startsWith("text/")
+  if (part?.input_audio || part?.audio || part?.input_video || part?.video) return true
+  if (part?.file || part?.file_id || part?.fileId) return true
+  if (type && !TEXT_INPUT_TYPES.has(type) && (part?.url || part?.data || part?.filename || part?.name)) return true
+  return false
+}
+
+export function estimateTokens(messages) {
+  let text = ""
+  let attachmentTokens = 0
+  for (const msg of messages ?? []) {
+    const parts = Array.isArray(msg?.content) ? msg.content : typeof msg?.content === "string" ? [{ type: "text", text: msg.content }] : []
+    for (const p of parts) {
+      if (typeof p === "string") text += p
+      else if (p && typeof p === "object") {
+        if (typeof p.text === "string") text += p.text
+        if (partNeedsVision(p)) attachmentTokens += IMAGE_TOKEN_ESTIMATE
+      }
+    }
+    if (typeof msg?.tool_calls === "string") text += msg.tool_calls
+  }
+  return countTokens(text) + attachmentTokens
+}
+
+const messageHasImage = (messages) => {
+  if (!Array.isArray(messages)) return false
+  for (const msg of messages) {
+    const parts = Array.isArray(msg.content) ? msg.content : typeof msg.content === "string" ? [msg.content] : []
+    for (const p of parts) {
+      if (p && typeof p === "object" && partNeedsVision(p)) return true
+    }
+  }
+  return false
+}
+
+const nextUtcMidnight = (t = Date.now()) => {
+  const d = new Date(t)
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1)
+}
+
+function parseRetryAfter(value) {
+  if (!value) return undefined
+  const secs = Number(value)
+  if (Number.isFinite(secs) && secs > 0) return Date.now() + secs * 1000
+  const at = Date.parse(value)
+  return Number.isFinite(at) && at > Date.now() ? at : undefined
+}
+
+// 重试事件里的 Retry-After 可能是数字、字符串、headers 对象或普通对象。
+function errorRetryAfter(error) {
+  if (!error) return undefined
+  const direct = error.retryAfter ?? error.retry_after
+  if (direct !== undefined && direct !== null) return parseRetryAfter(direct)
+  const headers = error.headers
+  if (!headers) return undefined
+  if (typeof headers.get === "function") return parseRetryAfter(headers.get("retry-after"))
+  if (typeof headers["retry-after"] !== "undefined") return parseRetryAfter(headers["retry-after"])
+  return undefined
+}
+
+// ---- 卫生层：冷却跨重启持久化 + 会话内存清理 ----
+// 单独文件，绝不触碰用户既有的 free-rotate.state.json。
+const COOLDOWN_FILE = "free-rotate.cooldowns.json"
+const COOLDOWN_REFRESH_MS = 5_000
+const MAX_COOLDOWN_ENTRIES = 200
+const PENDING_TTL_MS = 60 * 60_000 // 超过 1 小时仍无响应的请求视为已死
+const PENDING_OK_TTL_MS = 5 * 60_000 // 成功响应后留一小段窗口，供流内错误触发 retry 冷却
+const STICKY_TTL_MS = 6 * 60 * 60_000
+const ASSIGNED_TTL_MS = 24 * 60 * 60_000
+const MAX_TRACKED_SESSIONS = 2_000
+
+const isObject = (v) => v && typeof v === "object" && !Array.isArray(v)
+
+// XDG 目录必须是绝对路径；相对值按规范忽略，避免把状态写进当前工作目录。
+export function resolveXdg(value, fallback) {
+  return typeof value === "string" && path.isAbsolute(value) ? value : fallback
+}
+
+// 日志脱敏：错误信息可能带出 Authorization/key/token，写盘前统一替换并截断。
+export function redactSecrets(value) {
+  return String(value ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[redacted]")
+    .replace(/\b(api[_-]?key|token|secret|password|authorization)(\s*[=:]\s*)[^\s,;"']+/gi, "$1$2[redacted]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted]")
+    .slice(0, 500)
+}
+
+// 读取持久化冷却，丢弃过期/损坏项，按到期时间保留最近的若干条。永不抛错。
+export function readCooldowns(file, now = Date.now()) {
+  let raw
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8"))
+  } catch {
+    return new Map()
+  }
+  const src = isObject(raw?.cooldowns) ? raw.cooldowns : isObject(raw) ? raw : {}
+  const live = []
+  for (const [model, rec] of Object.entries(src)) {
+    const until = typeof rec === "number" ? rec : Number(rec?.until)
+    if (!Number.isFinite(until) || until <= now) continue // 过期项直接丢掉
+    live.push([model, { until, reason: typeof rec?.reason === "string" ? rec.reason : "persisted" }])
+  }
+  live.sort((a, b) => b[1].until - a[1].until)
+  return new Map(live.slice(0, MAX_COOLDOWN_ENTRIES))
+}
+
+function writeJsonAtomic(file, data) {
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
+  fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 })
+  fs.renameSync(tmp, file)
+}
+
+// 多进程（Warp / 多窗口）共享冷却文件：用目录锁把 read→merge→rename 串行化，
+// 避免两个进程交错读旧值导致丢条目。抢不到锁时限时等待，超时后降级为原来的
+// 尽力合并（不比旧实现更差），过期锁按 mtime 清理以防崩溃残留。
+const LOCK_TRIES = 20
+const LOCK_WAIT_MS = 2
+const LOCK_STALE_MS = 2_000
+const sleepSync = (ms) => {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {}
+}
+function acquireDirLock(dir) {
+  for (let i = 0; i < LOCK_TRIES; i++) {
+    try {
+      fs.mkdirSync(dir)
+      return true
+    } catch (e) {
+      if (e?.code !== "EEXIST") return false
+    }
+    try {
+      if (Date.now() - fs.statSync(dir).mtimeMs > LOCK_STALE_MS) {
+        fs.rmdirSync(dir)
+        continue
+      }
+    } catch {}
+    sleepSync(LOCK_WAIT_MS)
+  }
+  return false
+}
+
+// 先读后合并再原子 rename：多进程各自只追加/延长自己的条目，不会清空别人的冷却。
+export function writeCooldown(file, model, until, reason, now = Date.now()) {
+  const lock = `${file}.lock`
+  const locked = (() => {
+    try {
+      return acquireDirLock(lock)
+    } catch {
+      return false
+    }
+  })()
+  try {
+    const merged = readCooldowns(file, now)
+    const prev = merged.get(model)
+    if (!prev || prev.until < until) merged.set(model, { until, reason })
+    const entries = [...merged.entries()].sort((a, b) => b[1].until - a[1].until).slice(0, MAX_COOLDOWN_ENTRIES)
+    writeJsonAtomic(file, {
+      version: 1,
+      updatedAt: new Date(now).toISOString(),
+      cooldowns: Object.fromEntries(entries),
+    })
+    return new Map(entries)
+  } finally {
+    if (locked) {
+      try {
+        fs.rmdirSync(lock)
+      } catch {}
+    }
+  }
+}
+
+// 只清理已完成或明显超时的请求；新近仍进行中的请求保留。
+export function sweepMemory({ pending, sticky, assigned }, now = Date.now(), limits = {}) {
+  const pendingTtlMs = limits.pendingTtlMs ?? PENDING_TTL_MS
+  const pendingOkTtlMs = limits.pendingOkTtlMs ?? PENDING_OK_TTL_MS
+  const stickyTtlMs = limits.stickyTtlMs ?? STICKY_TTL_MS
+  const assignedTtlMs = limits.assignedTtlMs ?? ASSIGNED_TTL_MS
+  const maxSessions = limits.maxSessions ?? MAX_TRACKED_SESSIONS
+  for (const [key, value] of pending) {
+    const list = Array.isArray(value) ? value : [value]
+    const live = list.filter((rec) => {
+      const ttl = rec?.ok ? pendingOkTtlMs : pendingTtlMs
+      return !(rec?.done || now - (rec?.at ?? 0) > ttl)
+    })
+    if (live.length) pending.set(key, live)
+    else pending.delete(key)
+  }
+  for (const [key, rec] of sticky) {
+    if (!rec || now - (rec.at ?? 0) > stickyTtlMs) sticky.delete(key)
+  }
+  for (const [key, at] of assigned) {
+    if (now - (at ?? 0) > assignedTtlMs) assigned.delete(key)
+  }
+  while (sticky.size > maxSessions) sticky.delete(sticky.keys().next().value)
+  while (assigned.size > maxSessions) assigned.delete(assigned.keys().next().value)
+}
+
+// 只接受 opencode 主目录里的明确零价模型：
+// - providerID 必须精确等于 "opencode"（opencode-go 是订阅渠道，自动排除）
+// - 价签必须同时给出 input/output/cache.read/cache.write，且全部为 0
+// - 任一字段缺失、非数组、空数组或非零都拒绝（绝不当成免费）
+export const isFreeModel = (m, autoModelID, exclude) =>
+  m?.providerID === "opencode" &&
+  typeof m.id === "string" &&
+  m.id.length > 0 &&
+  m.id !== autoModelID &&
+  m.enabled === true &&
+  m.status === "active" &&
+  !exclude.includes(m.id) &&
+  Array.isArray(m.cost) &&
+  m.cost.length > 0 &&
+  m.cost.every((c) => c?.input === 0 && c?.output === 0 && c?.cache?.read === 0 && c?.cache?.write === 0)
 
 export default {
   id: "local.free-rotate",
@@ -93,7 +310,6 @@ export default {
       explore: userCfg.explore ?? DEFAULTS.explore,
       prefer: Array.isArray(userCfg.prefer) ? userCfg.prefer : DEFAULTS.prefer,
       exclude: Array.isArray(userCfg.exclude) ? userCfg.exclude : DEFAULTS.exclude,
-      contextLimit: userCfg.contextLimit ?? DEFAULTS.contextLimit,
     }
 
     const log = (msg) => {
@@ -101,56 +317,6 @@ export default {
         // 日志不含请求体、请求头、session ID 或用户配置值；错误信息先脱敏。
         fs.appendFileSync(logFile, `${new Date().toISOString()} pid=${process.pid} ${redactSecrets(msg)}\n`, { mode: 0o600 })
       } catch {}
-    }
-
-    // ---- 免费池：运行时从 OpenCode 模型目录过滤，不再依赖每日同步 ----
-    // 目录与冷却状态必须在 model.transform 之前声明：回调可能被同步调用，
-    // 回调里读到的必须是已初始化的值（否则 TDZ ReferenceError，模型根本注册不上）。
-    let catalog = null
-    let catalogAt = 0
-    const bustCatalog = () => {
-      catalog = null
-      catalogAt = 0
-    }
-
-    // ---- 冷却：从独立文件恢复；多进程共享该文件，每次写入前重新读取并合并 ----
-    const cooldown = readCooldowns(cooldownFile)
-    let cooldownAt = Date.now()
-    const refreshCooldowns = (now, force = false) => {
-      if (!force && now - cooldownAt < COOLDOWN_REFRESH_MS_EXPORT) return
-      cooldownAt = now
-      for (const [model, rec] of readCooldowns(cooldownFile, now)) {
-        const cur = cooldown.get(model)
-        if (!cur || cur.until < rec.until) cooldown.set(model, rec)
-      }
-      for (const [model, rec] of cooldown) if (!(rec?.until > now)) cooldown.delete(model)
-    }
-
-    // ---- 虚拟模型 context 窗口：跟随"当前可用"的免费池 ----
-    // transform 回调是同步的，不能在里面 await：回调只读这里的内存状态，
-    // 状态一变就由 syncLimit 触发 ctx.model.reload()，OpenCode 会重放回调。
-    // output 不在这里维护：单次请求的输出由 http.request clamp 到所选模型自己的 output。
-    const computeContext = () => effectiveContext(catalog, cooldown, Date.now(), { context: cfg.contextLimit })
-    let replayed = null // 最近一次回调真正写进注册表的 context
-    let replaySeq = 0 // 回调每执行一次 +1，用来确认 reload 是否真的触发了重放
-    let reloading = false
-    let ready = false // transform 注册完成后才开始同步
-    const syncLimit = () => {
-      if (!ready || reloading || typeof ctx.model?.reload !== "function") return
-      const next = computeContext()
-      if (next === replayed) return
-      reloading = true
-      const seqBefore = replaySeq
-      log(`LIMIT_RELOAD context=${next}`)
-      Promise.resolve()
-        .then(() => ctx.model.reload())
-        .catch((e) => log(`RELOAD_ERROR ${e?.message ?? e}`))
-        .finally(() => {
-          reloading = false
-          // 只有这次 reload 真的重放了回调、且状态在途中有变，才再来一次；
-          // reload 没触发重放时直接停，避免成环。
-          if (replaySeq > seqBefore && computeContext() !== replayed) syncLimit()
-        })
     }
 
     // Register an opt-in alias only when the provider is available; never alter the default.
@@ -180,16 +346,16 @@ export default {
             model.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
             model.status = "active"
             model.enabled = true
-            // 只维护动态 context（被 contextLimit 封顶）；output 不上报也不覆盖，
-            // 保持 OpenCode 的默认值——单次请求输出由 http.request clamp 到所选模型自己的 output。
-            // 必须同步且便宜：OpenCode 每次 rebuild 都会重放这里。
-            if (!model.limit || typeof model.limit !== "object") model.limit = {}
-            model.limit.context = computeContext()
-            replaySeq++
-            replayed = model.limit.context
+            // 动态匹配免费池中最大可用上下文和输出上限，不再硬编码 200k
+            const freeModelsForLimit = catalog || []
+            const maxCtx = freeModelsForLimit.reduce((max, x) => Math.max(max, x.context ?? 0), 0)
+            const maxOut = freeModelsForLimit.reduce((max, x) => Math.max(max, x.output ?? 0), 0)
+            model.limit = {
+              context: maxCtx > 0 ? maxCtx : 1_048_576,
+              output: maxOut > 0 ? maxOut : 131_072,
+            }
           })
         })
-        ready = true
         if (skipped) log(`REGISTER_SKIP ${skipped}`)
         else log(`REGISTER_OK ${cfg.autoModelID}`)
       } catch (e) {
@@ -197,6 +363,13 @@ export default {
       }
     }
 
+    // ---- 免费池：运行时从 OpenCode 模型目录过滤，不再依赖每日同步 ----
+    let catalog = null
+    let catalogAt = 0
+    const bustCatalog = () => {
+      catalog = null
+      catalogAt = 0
+    }
     const getFreeModels = async () => {
       if (catalog && Date.now() - catalogAt < cfg.catalogTtlMs) return catalog
       let list
@@ -227,21 +400,7 @@ export default {
         }))
       catalogAt = Date.now()
       log(`CATALOG free=${catalog.length} [${catalog.map((m) => m.id).join(",")}]`)
-      syncLimit() // 目录变了，上报窗口可能也要跟着变
       return catalog
-    }
-
-    // 目录变更：立即刷新目录并同步窗口。防抖是因为我们自己的 reload 也会触发
-    // model.updated；刷新后窗口不变就不会再 reload，成环即止。
-    let refreshTimer = null
-    const scheduleCatalogRefresh = (delay = 200) => {
-      clearTimeout(refreshTimer)
-      refreshTimer = setTimeout(() => {
-        refreshTimer = null
-        bustCatalog()
-        void getFreeModels()
-      }, delay)
-      refreshTimer.unref?.()
     }
 
     // 目录变更时失效缓存；订阅失败则退回 TTL。
@@ -249,42 +408,23 @@ export default {
     try {
       controller = new AbortController()
       void (async () => {
-        for await (const _ of ctx.event.subscribe({ types: ["model.updated"], signal: controller.signal })) {
-          scheduleCatalogRefresh()
-        }
+        for await (const _ of ctx.event.subscribe({ types: ["model.updated"], signal: controller.signal })) bustCatalog()
       })().catch(() => {})
     } catch {}
 
-    // 冷却到期：到点重新读一次，让上报窗口及时恢复，而不是等下一次请求。
-    let expiryTimer = null
-    const scheduleExpiry = () => {
-      clearTimeout(expiryTimer)
-      expiryTimer = null
-      const now = Date.now()
-      let earliest = Infinity
-      for (const rec of cooldown.values()) if (rec?.until > now && rec.until < earliest) earliest = rec.until
-      if (!Number.isFinite(earliest)) return
-      expiryTimer = setTimeout(
-        () => {
-          expiryTimer = null
-          refreshCooldowns(Date.now(), true)
-          scheduleExpiry()
-          syncLimit()
-        },
-        Math.min(earliest - now + 50, 2_000_000_000),
-      )
-      expiryTimer.unref?.()
+    // ---- 状态：内存中的冷却 / 会话粘性 / 进行中的请求 ----
+    // 冷却从独立文件恢复；多进程共享该文件，每次写入前重新读取并合并。
+    const cooldown = readCooldowns(cooldownFile)
+    let cooldownAt = Date.now()
+    const refreshCooldowns = (now) => {
+      if (now - cooldownAt < COOLDOWN_REFRESH_MS) return
+      cooldownAt = now
+      for (const [model, rec] of readCooldowns(cooldownFile, now)) {
+        const cur = cooldown.get(model)
+        if (!cur || cur.until < rec.until) cooldown.set(model, rec)
+      }
+      for (const [model, rec] of cooldown) if (!(rec?.until > now)) cooldown.delete(model)
     }
-    const cooldownsChanged = () => {
-      scheduleExpiry()
-      syncLimit()
-    }
-
-    // 启动时先拉一次目录，让第一次列模型就上报真实窗口而不是兜底值。
-    await getFreeModels()
-    scheduleExpiry() // 恢复的持久化冷却也需要到期定时器
-
-    // ---- 状态：会话粘性 / 进行中的请求 ----
     const sticky = new Map() // sessionID -> { model, at }
     const pending = new Map() // `${sessionID}:${kind}` -> [{ model, reqId, done, ok, at }]
     // 已分配过模型的会话：重试时不探索，确定性选下一个最优
@@ -371,11 +511,10 @@ export default {
         log(`COOLDOWN_PERSIST_ERROR ${e?.message ?? e}`)
       }
       log(`COOLDOWN ${model} until ${new Date(until).toISOString()} (${reason})`)
-      cooldownsChanged() // 可用池变小，上报窗口可能也要随之下降
     }
 
     log(
-      `loaded: catalog=runtime(ctx.model.list) free=${catalog?.length ?? "?"} limit=${computeContext()} prefer=${cfg.prefer.length} exclude=${cfg.exclude.length} cooldown={persisted:${cooldown.size}}`,
+      `loaded: catalog=runtime(ctx.model.list) prefer=${cfg.prefer.length} exclude=${cfg.exclude.length} cooldown={persisted:${cooldown.size}}`,
     )
 
     await ctx.session.hook(
@@ -403,7 +542,6 @@ export default {
         const req = event.request
         const now = Date.now()
         refreshCooldowns(now)
-        syncLimit() // 定时器被挂起时，冷却过期只能靠请求路径发现
         sweepMemory({ pending, sticky, assigned }, now)
         const hasImage = messageHasImage(body.messages)
         const need = estimateTokens(body.messages)
@@ -530,8 +668,6 @@ export default {
     )
 
     return () => {
-      clearTimeout(refreshTimer)
-      clearTimeout(expiryTimer)
       try {
         controller?.abort()
       } catch {}

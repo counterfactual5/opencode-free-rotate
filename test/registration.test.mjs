@@ -11,7 +11,7 @@ import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 const pluginPath = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "index.js")).href
-const { default: plugin, isFreeModel, redactSecrets, resolveXdg, effectiveContext } = await import(pluginPath)
+const { default: plugin, isFreeModel, redactSecrets, resolveXdg } = await import(pluginPath)
 
 const NULL_COST = () => [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
 const model = (id, extra = {}) => ({
@@ -175,9 +175,7 @@ test("注册：V2 model.transform 注册 opencode/free-rotate，不修改默认�
   assert.deepEqual(draft.variants, [])
   assert.equal(typeof draft.time.released, "number")
   assert.deepEqual(draft.cost, [{ input: 0, output: 0, cache: { read: 0, write: 0 } }])
-  // 只改 context；output 不动（保持 OpenCode/模型默认值，单次请求再 clamp 到所选模型）。
-  assert.equal(draft.limit.context, 1_048_576)
-  assert.equal(draft.limit.output, 32_000)
+  assert.deepEqual(draft.limit, { context: 1048576, output: 131072 })
   assert.equal(defaultTouched, false)
 
   // provider 不存在时不应创建别名（避免注册到不可用 provider）。
@@ -422,13 +420,12 @@ test("请求安全：非 POST、非虚拟模型、坏 JSON 都不改写请求", 
 test("XDG 与日志：不写全局 config、不记录 session/偏好、错误信息脱敏", async (t) => {
   const globalConfig = JSON.stringify({ prefer: ["private-prefer-model"], autoModelID: "free-rotate" })
   const env = isolate(t, { globalConfig, models: [] })
+  const live = await env.start()
 
-  // 目录在 setup 时就会拉一次；让它在启动阶段直接抛错，覆盖"错误信息必须脱敏"的路径。
   const secret = "sk-live-abcdefghijklmnop"
   env.ctx.model.list = async () => {
     throw new Error(`Authorization: Bearer ${secret} api_key=also-secret token=hidden`)
   }
-  const live = await env.start()
   const result = await request(live.hooks, { sessionID: "private-session-id", body: { model: "free-rotate", messages: [] } })
   assert.equal(result.body.model, "free-rotate")
 
@@ -455,136 +452,5 @@ test("XDG 与日志：不写全局 config、不记录 session/偏好、错误信
   const redacted = redactSecrets(`Bearer ${secret} api_key=abc123 password: hunter2 sk-zzzzzzzzzzzz`)
   assert.doesNotMatch(redacted, new RegExp(secret))
   assert.doesNotMatch(redacted, /abc123|hunter2|sk-zzzzzzzzzzzz/)
-  await live.dispose?.()
-})
-
-const waitFor = async (fn, ms = 2_000) => {
-  const start = Date.now()
-  while (!fn() && Date.now() - start < ms) await new Promise((r) => setTimeout(r, 10))
-}
-
-test("窗口上限：context 取可用池最大值并封顶，没有可用模型时用配置上限", () => {
-  const catalog = [
-    { id: "big", context: 1_000_000, output: 64_000 },
-    { id: "small", context: 200_000, output: 8_000 },
-    { id: "unknown", context: null, output: null },
-  ]
-  // output 不在这里维护：单次请求的输出 clamp 到所选模型自己的 output。
-  assert.equal(effectiveContext(catalog, new Map(), 1_000, { context: 1_048_576 }), 1_000_000)
-  // 1M 模型冷却中 → 用当前可用的最大 context
-  const cooling = new Map([["big", { until: 2_000 }]])
-  assert.equal(effectiveContext(catalog, cooling, 1_000, { context: 1_048_576 }), 200_000)
-  // 冷却到期 → 恢复
-  assert.equal(effectiveContext(catalog, cooling, 2_001, { context: 1_048_576 }), 1_000_000)
-  // 用户上限封顶
-  assert.equal(effectiveContext(catalog, new Map(), 1_000, { context: 500_000 }), 500_000)
-  // 没有可用模型（目录空 / 全部冷却 / 目录未知）→ 直接用上限，不编造数字
-  assert.equal(effectiveContext([], new Map(), 1_000, { context: 700_000 }), 700_000)
-  assert.equal(effectiveContext(null, new Map(), 1_000, { context: 700_000 }), 700_000)
-  const allCooling = new Map([["big", { until: 9_999 }], ["small", { until: 9_999 }]])
-  assert.equal(effectiveContext(catalog, allCooling, 1_000, { context: 700_000 }), 700_000)
-  // 非法上限回退到默认
-  assert.equal(effectiveContext(catalog, new Map(), 1_000, { context: "x" }), 1_000_000)
-  assert.equal(effectiveContext(catalog, new Map(), 1_000, {}), 1_000_000)
-})
-
-test("注册：transform 回调在 setup 期间被同步调用也不崩（TDZ 回归）", async (t) => {
-  const updates = []
-  const editor = {
-    provider: { get: () => ({ provider: { id: "opencode" }, models: new Map() }) },
-    get: () => undefined,
-    update: (_providerID, _modelID, fn) => {
-      const draft = {}
-      fn(draft)
-      updates.push(draft)
-    },
-  }
-  // 真实实现可能在 await 期间同步调用回调；此时目录还没拉取，必须安全回退到上限。
-  const env = isolate(t, {
-    models: [model("big-free", { limit: { context: 1_000_000, output: 64_000 } })],
-    transform: async (callback) => callback(editor),
-  })
-  const live = await env.start()
-  assert.equal(updates.length, 1)
-  // setup 期间目录还没拉取，context 落回上限；output 不再被插件改写。
-  assert.equal(updates[0].limit?.context, 1_048_576)
-  const log = fs.readFileSync(path.join(env.stateDir, "free-rotate.log"), "utf8")
-  assert.doesNotMatch(log, /REGISTER_ERROR/)
-  assert.match(log, /REGISTER_OK/)
-  await live.dispose?.()
-})
-
-test("窗口：上报值跟随可用池变化，且只在变化时才 reload", async (t) => {
-  const env = isolate(t, {
-    config: { explore: 0, prefer: ["big-free", "small-free"], shortCooldownMs: 300 },
-    models: [
-      model("big-free", { limit: { context: 1_000_000, output: 64_000 } }),
-      model("small-free", { limit: { context: 200_000, output: 8_000 } }),
-    ],
-  })
-  const drafts = []
-  const editor = {
-    provider: { get: () => ({ provider: { id: "opencode" }, models: new Map() }) },
-    get: () => undefined,
-    update: (_providerID, _modelID, fn) => {
-      const draft = {}
-      fn(draft)
-      drafts.push(draft.limit)
-    },
-  }
-  let reloads = 0
-  // 模拟 OpenCode：reload() 重放所有 transform 回调。
-  env.ctx.model.reload = async () => {
-    reloads++
-    for (const cb of env.transformCalls) cb(editor)
-  }
-  const live = await env.start()
-  await waitFor(() => reloads === 1)
-  assert.equal(reloads, 1) // 启动拉目录后同步了一次窗口
-  assert.equal(drafts.at(-1)?.context, 1_000_000)
-
-  // 窗口没变的请求不应触发 reload
-  const first = await request(live.hooks, { sessionID: "w1" })
-  assert.equal(first.body.model, "big-free")
-  await respond(live.hooks, { sessionID: "w1" })
-  await new Promise((r) => setTimeout(r, 30))
-  assert.equal(reloads, 1)
-
-  // big-free 429 → context 降到当前可用的最大值，并 reload
-  const second = await request(live.hooks, { sessionID: "w2" })
-  assert.equal(second.body.model, "big-free")
-  await respond(live.hooks, { sessionID: "w2", status: 429, body: "slow down" })
-  await waitFor(() => reloads === 2)
-  assert.equal(reloads, 2)
-  assert.equal(drafts.at(-1)?.context, 200_000)
-
-  // 冷却到期（定时器）→ context 恢复并 reload
-  await waitFor(() => reloads === 3)
-  assert.equal(reloads, 3)
-  assert.equal(drafts.at(-1)?.context, 1_000_000)
-  await live.dispose?.()
-})
-
-test("窗口：项目 contextLimit 确实限制注册的上下文", async (t) => {
-  const env = isolate(t, { config: { contextLimit: 100_000 }, models: [model("big", { limit: { context: 1_000_000, output: 32_000 } })] })
-  const live = await env.start()
-  let limit
-  live.transformCalls[0]({
-    provider: { get: () => ({}) }, get: () => undefined,
-    update: (_provider, _id, fn) => { const draft = { limit: { output: 32_000 } }; fn(draft); limit = draft.limit },
-  })
-  assert.equal(limit.context, 100_000)
-  assert.equal(limit.output, 32_000)
-  await live.dispose?.()
-})
-
-test("输出：仅缩小超过选中模型上限的请求值", async (t) => {
-  const env = isolate(t, { config: { explore: 0 }, models: [model("free", { limit: { context: 200_000, output: 8_000 } })] })
-  const live = await env.start()
-  const body = { model: "free-rotate", messages: [], max_tokens: 20_000, max_completion_tokens: 4_000 }
-  const result = await request(live.hooks, { body })
-  assert.equal(result.body.max_tokens, 8_000)
-  assert.equal(result.body.max_completion_tokens, 4_000)
-  assert.equal(result.body.max_output_tokens, undefined)
   await live.dispose?.()
 })

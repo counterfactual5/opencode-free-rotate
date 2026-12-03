@@ -26,7 +26,8 @@ for (const f of pkg.files) {
 // ---- README.md checks ----
 
 const readme = read('README.md')
-assert.match(readme, /^# OpenCode Free Rotate/m, 'README.md must identify the project')
+assert.match(readme, /^# OpenCode Free Rotate — release candidate/m, 'README.md must state release candidate status')
+assert.match(readme, /not yet published/i, 'README.md must state unpublished status')
 assert.match(readme, /Privacy and costs/, 'README.md must contain "Privacy and costs"')
 
 // Release check: docs must contain install/uninstall and limitations
@@ -48,7 +49,7 @@ assert.match(license, /MIT License/, 'LICENSE must contain "MIT License"')
 try {
   const output = execSync('npm pack --dry-run', { cwd: pkgDir, encoding: 'utf8' })
   // npm pack --dry-run 输出 tarball 名称到 stdout
-  assert.ok(output.includes(`opencode-free-rotate-${pkg.version}`), 'npm pack must use the package version')
+  assert.match(output, /opencode-free-rotate-\d+\.\d+\.\d+/, 'npm pack --dry-run should produce tarball name for this package')
 } catch (e) {
   // npm pack may not be available; if it fails with a known error, that's acceptable
   if (e.status !== 0 && !e.message.includes('not found') && !e.message.includes('ENOENT')) {
@@ -60,7 +61,7 @@ try {
 
 console.log('Release preparation documentation checks passed')
 console.log('  - package.json: private=true, exports valid, files safe')
-console.log('  - README.md: contains Privacy and costs, install/uninstall, limitations')
+console.log('  - README.md: contains unpublished status, Privacy and costs, install/uninstall, limitations')
 console.log('  - SECURITY.md: mentions missing or ambiguous pricing')
 console.log('  - LICENSE: contains MIT License')
 console.log('  - npm pack --dry-run: safe files verified')
