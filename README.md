@@ -64,3 +64,10 @@ npm test        # router, registration, security-regression, install, release ch
 
 Passing tests is not a functional or security validation of a live install;
 see [SECURITY.md](SECURITY.md).
+
+## Model Selection & Intelligence
+
+Most heavy model routers maintain external benchmark feeds (like LMArena or Artificial Analysis) to dynamically rank models by reasoning intelligence. **`opencode-free-rotate` takes a different approach: on free tiers, availability beats benchmarks.**
+
+- **Reliability over Static Scores**: A "smarter" model that currently returns a `429 Rate Limited` or `500 Server Error` has 0% utility. This router prioritizes getting a working response right now, instantly failing over through the healthy candidate chain.
+- **Tailoring via `prefer`**: If you prefer specific model families for heavier coding tasks (such as DeepSeek), you can order them using the `prefer` array in your `free-rotate.json` configuration, letting you guide intelligence without the bloat of an external scoring engine.
