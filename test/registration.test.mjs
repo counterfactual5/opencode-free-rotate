@@ -564,3 +564,27 @@ test("窗口：上报值跟随可用池变化，且只在变化时才 reload", a
   assert.equal(drafts.at(-1)?.context, 1_000_000)
   await live.dispose?.()
 })
+
+test("窗口：项目 contextLimit 确实限制注册的上下文", async (t) => {
+  const env = isolate(t, { config: { contextLimit: 100_000 }, models: [model("big", { limit: { context: 1_000_000, output: 32_000 } })] })
+  const live = await env.start()
+  let limit
+  live.transformCalls[0]({
+    provider: { get: () => ({}) }, get: () => undefined,
+    update: (_provider, _id, fn) => { const draft = { limit: { output: 32_000 } }; fn(draft); limit = draft.limit },
+  })
+  assert.equal(limit.context, 100_000)
+  assert.equal(limit.output, 32_000)
+  await live.dispose?.()
+})
+
+test("输出：仅缩小超过选中模型上限的请求值", async (t) => {
+  const env = isolate(t, { config: { explore: 0 }, models: [model("free", { limit: { context: 200_000, output: 8_000 } })] })
+  const live = await env.start()
+  const body = { model: "free-rotate", messages: [], max_tokens: 20_000, max_completion_tokens: 4_000 }
+  const result = await request(live.hooks, { body })
+  assert.equal(result.body.max_tokens, 8_000)
+  assert.equal(result.body.max_completion_tokens, 4_000)
+  assert.equal(result.body.max_output_tokens, undefined)
+  await live.dispose?.()
+})

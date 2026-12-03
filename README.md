@@ -1,9 +1,6 @@
-# OpenCode Free Rotate — release candidate
+# OpenCode Free Rotate
 
-**Release candidate, not yet published.** No Git repository or npm package is
-public; distribution commands are documented but unverified against a published
-registry. Local directory installation has been verified against a real
-isolated OpenCode CLI.
+An open-source OpenCode V2 plugin distributed via GitHub. It is not published to npm.
 
 ## What it is
 
@@ -25,8 +22,8 @@ router and never falls back to a paid model.
   among free models that are in the live catalog and not cooling down, capped by
   `contextLimit`. When the pool changes it is re-announced with
   `ctx.model.reload()`, so OpenCode sees the new window without a restart. The
-  output limit is not advertised separately; each request is clamped to the
-  selected model's own `output`.
+  output limit is not managed separately; existing numeric request limits are
+  capped at the selected model's output limit.
 - Tested offline in isolated environments (unit/integration checks, no real
   inference).
 
@@ -47,9 +44,9 @@ The virtual model advertises a **dynamic context window**, not a fixed one: the
 largest `context` among free models that are currently available (in the live
 catalog and not cooling down), capped by `contextLimit` (default `1048576`).
 When no free model is available it advertises the cap, and never routes to a
-paid model. The output limit is left to OpenCode's default; each request is
-clamped to the selected model's own `output` (in `http.request`), so a model
-that can only emit 32k never promises more.
+paid model. The output limit is left to OpenCode's default. Existing numeric
+request limits are reduced if they exceed the chosen model's known output limit;
+smaller limits are not increased and missing limits are left unchanged.
 
 The window is re-announced through `ctx.model.reload()` when the pool changes —
 catalog refresh, a cooldown starting (429/5xx) or expiring — so OpenCode can
@@ -74,13 +71,11 @@ the alias appears in `opencode models` without touching user configuration.
 Remove by deleting the `free-rotate` plugin directory and reloading; state
 files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 
-## Distribution (Git / npm) — not published
+## Distribution (Git / npm)
 
-Publishing to GitHub/npm is **not done and not verified**. When you publish,
-prefer a pinned version over `@latest` (auto-update widens the supply chain).
-`opencode plugin add <git-url-or-package>#<version>` is the intended command
-but must be verified after publishing. `package.json` stays `private: true`
-until you decide to publish.
+Install the GitHub release with `opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.2.0'`.
+The npm package remains private and is not published. Prefer a pinned revision
+to automatic updates, and review provider limitations before use.
 
 ## Privacy and costs
 

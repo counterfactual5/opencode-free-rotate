@@ -130,7 +130,7 @@ export default {
     // transform 回调是同步的，不能在里面 await：回调只读这里的内存状态，
     // 状态一变就由 syncLimit 触发 ctx.model.reload()，OpenCode 会重放回调。
     // output 不在这里维护：单次请求的输出由 http.request clamp 到所选模型自己的 output。
-    const computeContext = () => effectiveContext(catalog, cooldown, Date.now(), cfg)
+    const computeContext = () => effectiveContext(catalog, cooldown, Date.now(), { context: cfg.contextLimit })
     let replayed = null // 最近一次回调真正写进注册表的 context
     let replaySeq = 0 // 回调每执行一次 +1，用来确认 reload 是否真的触发了重放
     let reloading = false
@@ -282,6 +282,7 @@ export default {
 
     // 启动时先拉一次目录，让第一次列模型就上报真实窗口而不是兜底值。
     await getFreeModels()
+    scheduleExpiry() // 恢复的持久化冷却也需要到期定时器
 
     // ---- 状态：会话粘性 / 进行中的请求 ----
     const sticky = new Map() // sessionID -> { model, at }

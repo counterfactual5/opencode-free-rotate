@@ -42,7 +42,7 @@ test("npm pack --dry-run 仅包含安全文件", () => {
   try {
     const output = execSync("npm pack --dry-run", { cwd: pkgDir, encoding: "utf8" })
     // npm pack --dry-run 输出 tarball 名称到 stdout
-    assert.match(output, /opencode-free-rotate-0\.1\.0/, "should produce tarball name for this package")
+    assert.ok(output.includes(`opencode-free-rotate-${JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")).version}`), "should produce tarball name for this package")
     // 检查 tarball 内容：npm notice 输出到 stderr，但我们验证 package.json files array 是安全的
     // 这里通过检查 package.json files array 间接验证
     const safeFiles = ["src/", "README.md", "SECURITY.md", "LICENSE"]
