@@ -21,10 +21,12 @@ router and never falls back to a paid model.
   input; unknown attachment types are treated conservatively.
 - Session stickiness, 429 `Retry-After` cooldowns persisted across restarts,
   non-recoverable 4xx neither retried nor cooled, all-cooling fails closed.
-- Dynamic window: the virtual model advertises the largest `context`/`output`
+- Dynamic context window: the virtual model advertises the largest `context`
   among free models that are in the live catalog and not cooling down, capped by
-  `contextLimit` / `outputLimit`. When the pool changes it is re-announced with
-  `ctx.model.reload()`, so OpenCode sees the new window without a restart.
+  `contextLimit`. When the pool changes it is re-announced with
+  `ctx.model.reload()`, so OpenCode sees the new window without a restart. The
+  output limit is not advertised separately; each request is clamped to the
+  selected model's own `output`.
 - Tested offline in isolated environments (unit/integration checks, no real
   inference).
 
@@ -36,17 +38,18 @@ global OpenCode config directory (`~/.config/opencode/free-rotate.json`):
 ```json
 {
   "contextLimit": 1048576,
-  "outputLimit": 131072,
   "prefer": ["deepseek-v4.1-flash-free"],
   "exclude": ["some-free-model"]
 }
 ```
 
-The virtual model advertises a **dynamic window**, not a fixed one: the largest
-`context`/`output` among free models that are currently available (in the live
-catalog and not cooling down), capped by `contextLimit` / `outputLimit`
-(defaults `1048576` / `131072`). When no free model is available it advertises
-the caps, and never routes to a paid model.
+The virtual model advertises a **dynamic context window**, not a fixed one: the
+largest `context` among free models that are currently available (in the live
+catalog and not cooling down), capped by `contextLimit` (default `1048576`).
+When no free model is available it advertises the cap, and never routes to a
+paid model. The output limit is left to OpenCode's default; each request is
+clamped to the selected model's own `output` (in `http.request`), so a model
+that can only emit 32k never promises more.
 
 The window is re-announced through `ctx.model.reload()` when the pool changes —
 catalog refresh, a cooldown starting (429/5xx) or expiring — so OpenCode can

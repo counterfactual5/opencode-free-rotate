@@ -11,7 +11,7 @@ import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 const pluginPath = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "index.js")).href
-const { default: plugin, isFreeModel, redactSecrets, resolveXdg, effectiveLimit } = await import(pluginPath)
+const { default: plugin, isFreeModel, redactSecrets, resolveXdg, effectiveContext } = await import(pluginPath)
 
 const NULL_COST = () => [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
 const model = (id, extra = {}) => ({
@@ -175,7 +175,9 @@ test("注册：V2 model.transform 注册 opencode/free-rotate，不修改默认�
   assert.deepEqual(draft.variants, [])
   assert.equal(typeof draft.time.released, "number")
   assert.deepEqual(draft.cost, [{ input: 0, output: 0, cache: { read: 0, write: 0 } }])
-  assert.deepEqual(draft.limit, { context: 1048576, output: 131072 })
+  // 只改 context；output 不动（保持 OpenCode/模型默认值，单次请求再 clamp 到所选模型）。
+  assert.equal(draft.limit.context, 1_048_576)
+  assert.equal(draft.limit.output, 32_000)
   assert.equal(defaultTouched, false)
 
   // provider 不存在时不应创建别名（避免注册到不可用 provider）。
@@ -461,37 +463,29 @@ const waitFor = async (fn, ms = 2_000) => {
   while (!fn() && Date.now() - start < ms) await new Promise((r) => setTimeout(r, 10))
 }
 
-test("窗口上限：取可用池最大值并封顶，没有可用模型时用配置上限", () => {
+test("窗口上限：context 取可用池最大值并封顶，没有可用模型时用配置上限", () => {
   const catalog = [
     { id: "big", context: 1_000_000, output: 64_000 },
     { id: "small", context: 200_000, output: 8_000 },
     { id: "unknown", context: null, output: null },
   ]
-  const caps = { context: 1_048_576, output: 131_072 }
+  // output 不在这里维护：单次请求的输出 clamp 到所选模型自己的 output。
+  assert.equal(effectiveContext(catalog, new Map(), 1_000, { context: 1_048_576 }), 1_000_000)
+  // 1M 模型冷却中 → 用当前可用的最大 context
   const cooling = new Map([["big", { until: 2_000 }]])
-
-  // 默认：池子里最大的窗口
-  assert.deepEqual(effectiveLimit(catalog, new Map(), 1_000, caps), { context: 1_000_000, output: 64_000 })
-  // 1M 模型冷却中 → 用当前可用的最大上下文
-  assert.deepEqual(effectiveLimit(catalog, cooling, 1_000, caps), { context: 200_000, output: 8_000 })
+  assert.equal(effectiveContext(catalog, cooling, 1_000, { context: 1_048_576 }), 200_000)
   // 冷却到期 → 恢复
-  assert.deepEqual(effectiveLimit(catalog, cooling, 2_001, caps), { context: 1_000_000, output: 64_000 })
+  assert.equal(effectiveContext(catalog, cooling, 2_001, { context: 1_048_576 }), 1_000_000)
   // 用户上限封顶
-  assert.deepEqual(effectiveLimit(catalog, new Map(), 1_000, { context: 500_000, output: 32_000 }), {
-    context: 500_000,
-    output: 32_000,
-  })
+  assert.equal(effectiveContext(catalog, new Map(), 1_000, { context: 500_000 }), 500_000)
   // 没有可用模型（目录空 / 全部冷却 / 目录未知）→ 直接用上限，不编造数字
-  const noModels = { context: 700_000, output: 16_000 }
-  assert.deepEqual(effectiveLimit([], new Map(), 1_000, noModels), noModels)
-  assert.deepEqual(effectiveLimit(null, new Map(), 1_000, noModels), noModels)
+  assert.equal(effectiveContext([], new Map(), 1_000, { context: 700_000 }), 700_000)
+  assert.equal(effectiveContext(null, new Map(), 1_000, { context: 700_000 }), 700_000)
   const allCooling = new Map([["big", { until: 9_999 }], ["small", { until: 9_999 }]])
-  assert.deepEqual(effectiveLimit(catalog, allCooling, 1_000, noModels), noModels)
+  assert.equal(effectiveContext(catalog, allCooling, 1_000, { context: 700_000 }), 700_000)
   // 非法上限回退到默认
-  assert.deepEqual(effectiveLimit(catalog, new Map(), 1_000, { context: "x", output: -1 }), {
-    context: 1_000_000,
-    output: 64_000,
-  })
+  assert.equal(effectiveContext(catalog, new Map(), 1_000, { context: "x" }), 1_000_000)
+  assert.equal(effectiveContext(catalog, new Map(), 1_000, {}), 1_000_000)
 })
 
 test("注册：transform 回调在 setup 期间被同步调用也不崩（TDZ 回归）", async (t) => {
@@ -512,7 +506,8 @@ test("注册：transform 回调在 setup 期间被同步调用也不崩（TDZ �
   })
   const live = await env.start()
   assert.equal(updates.length, 1)
-  assert.deepEqual(updates[0].limit, { context: 1_048_576, output: 131_072 })
+  // setup 期间目录还没拉取，context 落回上限；output 不再被插件改写。
+  assert.equal(updates[0].limit?.context, 1_048_576)
   const log = fs.readFileSync(path.join(env.stateDir, "free-rotate.log"), "utf8")
   assert.doesNotMatch(log, /REGISTER_ERROR/)
   assert.match(log, /REGISTER_OK/)
@@ -546,7 +541,7 @@ test("窗口：上报值跟随可用池变化，且只在变化时才 reload", a
   const live = await env.start()
   await waitFor(() => reloads === 1)
   assert.equal(reloads, 1) // 启动拉目录后同步了一次窗口
-  assert.deepEqual(drafts.at(-1), { context: 1_000_000, output: 64_000 })
+  assert.equal(drafts.at(-1)?.context, 1_000_000)
 
   // 窗口没变的请求不应触发 reload
   const first = await request(live.hooks, { sessionID: "w1" })
@@ -555,17 +550,17 @@ test("窗口：上报值跟随可用池变化，且只在变化时才 reload", a
   await new Promise((r) => setTimeout(r, 30))
   assert.equal(reloads, 1)
 
-  // big-free 429 → 窗口降到当前可用的最大上下文，并 reload
+  // big-free 429 → context 降到当前可用的最大值，并 reload
   const second = await request(live.hooks, { sessionID: "w2" })
   assert.equal(second.body.model, "big-free")
   await respond(live.hooks, { sessionID: "w2", status: 429, body: "slow down" })
   await waitFor(() => reloads === 2)
   assert.equal(reloads, 2)
-  assert.deepEqual(drafts.at(-1), { context: 200_000, output: 8_000 })
+  assert.equal(drafts.at(-1)?.context, 200_000)
 
-  // 冷却到期（定时器）→ 窗口恢复并 reload
+  // 冷却到期（定时器）→ context 恢复并 reload
   await waitFor(() => reloads === 3)
   assert.equal(reloads, 3)
-  assert.deepEqual(drafts.at(-1), { context: 1_000_000, output: 64_000 })
+  assert.equal(drafts.at(-1)?.context, 1_000_000)
   await live.dispose?.()
 })

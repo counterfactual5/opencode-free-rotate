@@ -6,12 +6,13 @@ import path from "path"
 // 保留：视觉过滤、上下文过滤、会话粘性、失败冷却 + 换模型、gzip 请求体解压。
 // 可选配置：项目 .opencode/free-rotate.json 或 ~/.config/opencode/free-rotate.json，
 // 只读 autoModelID / shortCooldownMs / freeLimitCooldownMs / retryDelayMs /
-// contextReserve / catalogTtlMs / explore / prefer / exclude / contextLimit / outputLimit；
+// contextReserve / catalogTtlMs / explore / prefer / exclude / contextLimit；
 // tiers 等旧字段忽略。
 //
-// 虚拟模型上报给 OpenCode 的窗口不是固定的：取"当前可用"（目录内且未冷却）模型的最大值，
-// 再被 contextLimit / outputLimit 封顶；没有可用模型时直接用这两个上限。
-// OpenCode 用它决定何时压缩上下文，所以池子一变（目录刷新、冷却开始/到期）就
+// 虚拟模型上报给 OpenCode 的 context 窗口是动态的：取"当前可用"（目录内且未冷却）模型的
+// 最大值，再被 contextLimit 封顶；没有可用模型时用 contextLimit。单次请求的输出上限
+// 不单独上报/维护——直接 clamp 到所选模型自己的 output，所以这里不再有 outputLimit。
+// OpenCode 用 context 决定何时压缩，池子一变（目录刷新、冷却开始/到期）就
 // ctx.model.reload() 让 OpenCode 重放 transform —— 且只在值真的变了时才 reload。
 
 const DEFAULTS = {
@@ -25,7 +26,6 @@ const DEFAULTS = {
   prefer: [],
   exclude: [],
   contextLimit: 1_048_576,
-  outputLimit: 131_072,
 }
 
 // 粗略 token 估算：中日韩字符约 1.5 字符/token，其余约 4 字符/token。
@@ -280,24 +280,19 @@ export const isFreeModel = (m, autoModelID, exclude) =>
   m.cost.length > 0 &&
   m.cost.every((c) => c?.input === 0 && c?.output === 0 && c?.cache?.read === 0 && c?.cache?.write === 0)
 
-// 虚拟模型上报给 OpenCode 的窗口：取"当前可用"（目录内、未冷却）模型的最大值，
-// 再被用户配置的上限封顶；一个可用模型都没有时直接用上限，不编造数字。
+// 虚拟模型上报给 OpenCode 的 context 窗口：取"当前可用"（目录内、未冷却）模型的最大 context，
+// 再被用户配置的 contextLimit 封顶；一个可用模型都没有时直接用 contextLimit，不编造数字。
 // 必须同步且便宜：它在 model.transform 回调里被调用，OpenCode 每次 rebuild 都会重放。
-export function effectiveLimit(catalog, cooldown, now = Date.now(), limits = {}) {
+// 输出不在此处维护——单次请求的 output 由 http.request 直接 clamp 到所选模型的 output。
+export function effectiveContext(catalog, cooldown, now = Date.now(), limits = {}) {
   const cap = (v, fallback) => (Number.isFinite(v) && v > 0 ? v : fallback)
   const contextLimit = cap(limits.context, DEFAULTS.contextLimit)
-  const outputLimit = cap(limits.output, DEFAULTS.outputLimit)
   let maxContext = 0
-  let maxOutput = 0
   for (const m of catalog ?? []) {
     if (cooldown?.get(m.id)?.until > now) continue
     if (m.context > maxContext) maxContext = m.context
-    if (m.output > maxOutput) maxOutput = m.output
   }
-  return {
-    context: maxContext > 0 ? Math.min(maxContext, contextLimit) : contextLimit,
-    output: maxOutput > 0 ? Math.min(maxOutput, outputLimit) : outputLimit,
-  }
+  return maxContext > 0 ? Math.min(maxContext, contextLimit) : contextLimit
 }
 
 export default {
@@ -339,7 +334,6 @@ export default {
       prefer: Array.isArray(userCfg.prefer) ? userCfg.prefer : DEFAULTS.prefer,
       exclude: Array.isArray(userCfg.exclude) ? userCfg.exclude : DEFAULTS.exclude,
       contextLimit: userCfg.contextLimit ?? DEFAULTS.contextLimit,
-      outputLimit: userCfg.outputLimit ?? DEFAULTS.outputLimit,
     }
 
     const log = (msg) => {
@@ -372,22 +366,22 @@ export default {
       for (const [model, rec] of cooldown) if (!(rec?.until > now)) cooldown.delete(model)
     }
 
-    // ---- 虚拟模型窗口：跟随"当前可用"的免费池 ----
+    // ---- 虚拟模型 context 窗口：跟随"当前可用"的免费池 ----
     // transform 回调是同步的，不能在里面 await：回调只读这里的内存状态，
     // 状态一变就由 syncLimit 触发 ctx.model.reload()，OpenCode 会重放回调。
-    const computeLimit = () => effectiveLimit(catalog, cooldown, Date.now(), cfg)
-    let replayed = null // 最近一次回调真正写进注册表的值
+    // output 不在这里维护：单次请求的输出由 http.request clamp 到所选模型自己的 output。
+    const computeContext = () => effectiveContext(catalog, cooldown, Date.now(), cfg)
+    let replayed = null // 最近一次回调真正写进注册表的 context
     let replaySeq = 0 // 回调每执行一次 +1，用来确认 reload 是否真的触发了重放
     let reloading = false
     let ready = false // transform 注册完成后才开始同步
-    const sameLimit = (a, b) => a && b && a.context === b.context && a.output === b.output
     const syncLimit = () => {
       if (!ready || reloading || typeof ctx.model?.reload !== "function") return
-      const next = computeLimit()
-      if (sameLimit(next, replayed)) return
+      const next = computeContext()
+      if (next === replayed) return
       reloading = true
       const seqBefore = replaySeq
-      log(`LIMIT_RELOAD context=${next.context} output=${next.output}`)
+      log(`LIMIT_RELOAD context=${next}`)
       Promise.resolve()
         .then(() => ctx.model.reload())
         .catch((e) => log(`RELOAD_ERROR ${e?.message ?? e}`))
@@ -395,7 +389,7 @@ export default {
           reloading = false
           // 只有这次 reload 真的重放了回调、且状态在途中有变，才再来一次；
           // reload 没触发重放时直接停，避免成环。
-          if (replaySeq > seqBefore && !sameLimit(computeLimit(), replayed)) syncLimit()
+          if (replaySeq > seqBefore && computeContext() !== replayed) syncLimit()
         })
     }
 
@@ -426,11 +420,13 @@ export default {
             model.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
             model.status = "active"
             model.enabled = true
-            // 取当前可用池的最大窗口，被 contextLimit / outputLimit 封顶；没有可用模型时用上限。
+            // 只维护动态 context（被 contextLimit 封顶）；output 不上报也不覆盖，
+            // 保持 OpenCode 的默认值——单次请求输出由 http.request clamp 到所选模型自己的 output。
             // 必须同步且便宜：OpenCode 每次 rebuild 都会重放这里。
-            model.limit = computeLimit()
+            if (!model.limit || typeof model.limit !== "object") model.limit = {}
+            model.limit.context = computeContext()
             replaySeq++
-            replayed = { ...model.limit }
+            replayed = model.limit.context
           })
         })
         ready = true
@@ -617,9 +613,8 @@ export default {
       cooldownsChanged() // 可用池变小，上报窗口可能也要随之下降
     }
 
-    const bootLimit = computeLimit()
     log(
-      `loaded: catalog=runtime(ctx.model.list) free=${catalog?.length ?? "?"} limit=${bootLimit.context}/${bootLimit.output} prefer=${cfg.prefer.length} exclude=${cfg.exclude.length} cooldown={persisted:${cooldown.size}}`,
+      `loaded: catalog=runtime(ctx.model.list) free=${catalog?.length ?? "?"} limit=${computeContext()} prefer=${cfg.prefer.length} exclude=${cfg.exclude.length} cooldown={persisted:${cooldown.size}}`,
     )
 
     await ctx.session.hook(
