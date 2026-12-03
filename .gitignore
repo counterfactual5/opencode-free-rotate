@@ -1,0 +1,24 @@
+# dependencies
+node_modules/
+
+# local state
+docs/.local/
+*.log
+*.state.json
+*.bak-*
+*.bak-*-*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# test artifacts
+coverage/
+*.tgz
+*.tar.gz

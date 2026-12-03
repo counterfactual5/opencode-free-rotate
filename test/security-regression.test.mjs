@@ -1,0 +1,367 @@
+#!/usr/bin/env node
+// 安全回归：覆盖 review-d6 确认的发布阻断与次要缺陷。
+// - 价格目录过期后拉取失败 => 失败关闭，不得沿用陈旧快照
+// - 模型 image 能力严格确认；消息侧 file/image mime 与未知附件保守按视觉处理
+// - 同 session/kind 并发请求错误归因不得误冷却其他模型（无可靠关联时保守处理）
+// - 不可恢复 4xx 不冷却/不重试；429 遵守 Retry-After；全冷却失败关闭
+// - 未知上下文窗口失败关闭；仅项目配置且无 XDG_STATE_HOME 时仍写 XDG state
+// 全部使用临时 HOME/XDG 与 mock ctx.model.list()，不联网、不调用真实模型。
+import test from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+const pluginPath = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "index.js")).href
+const { default: plugin, readCooldowns } = await import(pluginPath)
+
+const model = (id, extra = {}) => ({
+  id,
+  providerID: "opencode",
+  enabled: true,
+  status: "active",
+  cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
+  limit: { context: 200_000, output: 32_000 },
+  capabilities: { input: ["text"] },
+  ...extra,
+})
+
+function isolate(t, { config = { explore: 0 }, models = [], stateEnv = true } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "free-rotate-sec-"))
+  const home = path.join(root, "home")
+  const configHome = path.join(root, "xdg-config")
+  const stateHome = path.join(root, "xdg-state")
+  const project = path.join(root, "project")
+  fs.mkdirSync(path.join(configHome, "opencode"), { recursive: true })
+  fs.mkdirSync(path.join(project, ".opencode"), { recursive: true })
+  fs.mkdirSync(home, { recursive: true })
+
+  const previous = {
+    HOME: process.env.HOME,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+  }
+  process.env.HOME = home
+  process.env.XDG_CONFIG_HOME = configHome
+  if (stateEnv) process.env.XDG_STATE_HOME = stateHome
+  else delete process.env.XDG_STATE_HOME
+
+  fs.writeFileSync(path.join(project, ".opencode", "free-rotate.json"), JSON.stringify(config))
+
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const hooks = {}
+  const ctx = {
+    location: { directory: project },
+    model: { list: async () => models },
+    event: { subscribe: async function* () {} },
+    session: {
+      hook: async (name, fn) => {
+        hooks[name] = fn
+      },
+    },
+  }
+
+  const start = async () => {
+    const dispose = await plugin.setup(ctx)
+    return { ctx, hooks, dispose }
+  }
+  const stateDir = path.join(stateHome, "opencode", "free-rotate")
+  const homeStateDir = path.join(home, ".local", "state", "opencode", "free-rotate")
+  return { root, home, configHome, stateHome, project, stateDir, homeStateDir, ctx, hooks, start }
+}
+
+async function request(hooks, { sessionID = "s1", kind = "primary", body } = {}) {
+  const payload = body ?? { model: "free-rotate", messages: [{ role: "user", content: "hello" }] }
+  const event = {
+    request: new Request("http://localhost/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+    sessionID,
+    kind,
+  }
+  await hooks["http.request"](event)
+  return { event, body: JSON.parse(await event.request.text()) }
+}
+
+const respond = (hooks, { sessionID = "s1", kind = "primary", status = 200, body = "ok", retryAfter } = {}) =>
+  hooks["http.response"]({
+    sessionID,
+    kind,
+    response: new Response(body, { status, headers: retryAfter ? { "retry-after": String(retryAfter) } : {} }),
+  })
+
+const imageBody = (part = { type: "image_url", image_url: { url: "data:image/png;base64,x" } }) => ({
+  model: "free-rotate",
+  messages: [{ role: "user", content: [part] }],
+})
+
+// ---- 1. 陈旧价格目录必须失败关闭 ----
+test("价格目录：快照过期后拉取失败不沿用旧价格", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, catalogTtlMs: 20, prefer: ["alpha-free", "beta-free"] },
+    models: [model("alpha-free"), model("beta-free")],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "warm" })
+  assert.equal(first.body.model, "alpha-free")
+  await respond(live.hooks, { sessionID: "warm" })
+
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  env.ctx.model.list = async () => {
+    throw new Error("catalog unavailable")
+  }
+  const second = await request(live.hooks, { sessionID: "after-ttl" })
+  assert.equal(second.body.model, "free-rotate", "stale pricing must not be reused")
+  await live.dispose?.()
+})
+
+// ---- 2. 模型 image 能力必须严格确认 ----
+test("图片能力：pdf/video 能力不当作 vision，只有 image 才可接收图片", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["pdf-free", "video-free", "image-free"] },
+    models: [
+      model("pdf-free", { capabilities: { input: ["text", "pdf"] } }),
+      model("video-free", { capabilities: { input: ["text", "video"] } }),
+      model("image-free", { capabilities: { input: ["text", "image"] } }),
+    ],
+  })
+  const live = await env.start()
+  const result = await request(live.hooks, { sessionID: "img", body: imageBody() })
+  assert.equal(result.body.model, "image-free")
+  await respond(live.hooks, { sessionID: "img" })
+  await live.dispose?.()
+})
+
+test("图片识别：file + image/未知 mime 与未知附件保守按视觉处理", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["text-only", "vision-free"] },
+    models: [model("text-only"), model("vision-free", { capabilities: { input: ["text", "image"] } })],
+  })
+  const live = await env.start()
+  const parts = [
+    { type: "file", mime: "image/png", data: "eA==" },
+    { type: "file", mime: "application/octet-stream", data: "eA==" },
+    { type: "file", filename: "upload.bin", data: "eA==" },
+    { type: "input_audio", input_audio: { data: "eA==", format: "wav" } },
+  ]
+  for (const [index, part] of parts.entries()) {
+    const sessionID = `file-${index}`
+    const result = await request(live.hooks, { sessionID, body: imageBody(part) })
+    assert.equal(result.body.model, "vision-free", `attachment ${index} must be treated as vision`)
+    await respond(live.hooks, { sessionID })
+  }
+  await live.dispose?.()
+})
+
+test("图片 token：图片按真实数量级估算，不能绕过上下文过滤", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, contextReserve: 100 },
+    models: [model("tiny-vision", { limit: { context: 3_000, output: 1_000 }, capabilities: { input: ["text", "image"] } })],
+  })
+  const live = await env.start()
+  const result = await request(live.hooks, { sessionID: "tiny", body: imageBody() })
+  assert.equal(result.body.model, "free-rotate", "image must not fit a 3k window")
+  await live.dispose?.()
+})
+
+// ---- 3. 并发归因 ----
+test("并发：同 session/kind 两个在途请求失败时不得误冷却另一模型", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, contextReserve: 100, prefer: ["alpha-free", "vision-free"] },
+    models: [model("alpha-free"), model("vision-free", { capabilities: { input: ["text", "image"] } })],
+  })
+  const live = await env.start()
+  const a = await request(live.hooks, { sessionID: "concurrent" })
+  assert.equal(a.body.model, "alpha-free")
+  const b = await request(live.hooks, { sessionID: "concurrent", body: imageBody() })
+  assert.equal(b.body.model, "vision-free")
+
+  // 响应没有可靠请求 id；两条记录都在途，不能猜是哪一个失败。
+  await respond(live.hooks, { sessionID: "concurrent", status: 429, body: "FreeUsageLimit", retryAfter: 60 })
+  const cooled = readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json"))
+  assert.equal(cooled.has("alpha-free"), false, "must not cool the other in-flight model")
+  assert.equal(cooled.has("vision-free"), false, "must not guess the failing model")
+  await live.dispose?.()
+})
+
+test("并发：唯一在途请求仍可归因并冷却", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, shortCooldownMs: 1_000, prefer: ["alpha-free", "beta-free"] },
+    models: [model("alpha-free"), model("beta-free")],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "single" })
+  assert.equal(first.body.model, "alpha-free")
+  await respond(live.hooks, { sessionID: "single", status: 500 })
+  assert.equal(readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).has("alpha-free"), true)
+  await live.dispose?.()
+})
+
+test("并发：先成功后失败时仍能归因当前请求，不受旧成功窗口干扰", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, freeLimitCooldownMs: 60_000, prefer: ["alpha-free", "beta-free"] },
+    models: [model("alpha-free"), model("beta-free")],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "seq" })
+  assert.equal(first.body.model, "alpha-free")
+  await respond(live.hooks, { sessionID: "seq" })
+  const second = await request(live.hooks, { sessionID: "seq" })
+  assert.equal(second.body.model, "alpha-free")
+  await respond(live.hooks, { sessionID: "seq", status: 429, body: "FreeUsageLimit", retryAfter: 60 })
+  assert.equal(
+    readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).has("alpha-free"),
+    true,
+    "stale success window must not make the current failure ambiguous",
+  )
+  await live.dispose?.()
+
+  // 成功响应后的流内报错仍由 retry hook 归因到刚成功的模型。
+  const streamEnv = isolate(t, {
+    config: { explore: 0, freeLimitCooldownMs: 60_000, prefer: ["gamma-free"] },
+    models: [model("gamma-free")],
+  })
+  const streamLive = await streamEnv.start()
+  const streamed = await request(streamLive.hooks, { sessionID: "stream" })
+  assert.equal(streamed.body.model, "gamma-free")
+  await respond(streamLive.hooks, { sessionID: "stream" })
+  const retryEvent = {
+    sessionID: "stream",
+    kind: "primary",
+    attempt: 1,
+    model: { providerID: "opencode", id: "free-rotate" },
+    error: { status: 429, type: "rate-limit" },
+  }
+  await streamLive.hooks.retry(retryEvent)
+  assert.equal(retryEvent.decision?.retry, true)
+  assert.equal(readCooldowns(path.join(streamEnv.stateDir, "free-rotate.cooldowns.json")).has("gamma-free"), true)
+  await streamLive.dispose?.()
+})
+
+// ---- 4. 4xx / 429 / 全冷却 ----
+test("响应 4xx：不可恢复客户端错误不冷却模型", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, shortCooldownMs: 1_000, prefer: ["alpha-free", "beta-free"] },
+    models: [model("alpha-free"), model("beta-free")],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "bad-request" })
+  assert.equal(first.body.model, "alpha-free")
+  await respond(live.hooks, { sessionID: "bad-request", status: 400, body: "invalid request" })
+  assert.equal(readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).size, 0)
+
+  const second = await request(live.hooks, { sessionID: "after-400" })
+  assert.equal(second.body.model, "alpha-free", "a 400 must not rotate away from the model")
+  await respond(live.hooks, { sessionID: "after-400" })
+  await live.dispose?.()
+})
+
+test("响应 429：普通 429 也遵守 Retry-After", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, shortCooldownMs: 1_000, freeLimitCooldownMs: 60_000, prefer: ["alpha-free"] },
+    models: [model("alpha-free")],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "limited" })
+  assert.equal(first.body.model, "alpha-free")
+  const before = Date.now()
+  await respond(live.hooks, { sessionID: "limited", status: 429, body: "slow down", retryAfter: 30 })
+  const rec = readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).get("alpha-free")
+  assert.ok(rec, "429 must cool the model")
+  assert.ok(rec.until > before + 20_000, `Retry-After must win over short cooldown, got ${rec.until - before}ms`)
+  await live.dispose?.()
+})
+
+test("重试 4xx：不重试也不冷却；重试 429 按事件 kind 归因", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, shortCooldownMs: 1_000, freeLimitCooldownMs: 60_000, prefer: ["alpha-free", "beta-free"] },
+    models: [model("alpha-free"), model("beta-free")],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "retry-4xx" })
+  assert.equal(first.body.model, "alpha-free")
+  const bad = {
+    sessionID: "retry-4xx",
+    kind: "primary",
+    attempt: 1,
+    model: { providerID: "opencode", id: "free-rotate" },
+    error: { status: 400, type: "invalid-request" },
+  }
+  await live.hooks.retry(bad)
+  assert.notEqual(bad.decision?.retry, true, "non-recoverable 4xx must not be retried")
+  assert.equal(readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).size, 0)
+
+  const title = await request(live.hooks, { sessionID: "title-1", kind: "title" })
+  assert.equal(title.body.model, "alpha-free")
+  const titleRetry = {
+    sessionID: "title-1",
+    kind: "title",
+    attempt: 1,
+    model: { providerID: "opencode", id: "free-rotate" },
+    error: { status: 429, type: "rate-limit" },
+  }
+  await live.hooks.retry(titleRetry)
+  assert.equal(titleRetry.decision?.retry, true)
+  assert.equal(
+    readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).has("alpha-free"),
+    true,
+    "retry must attribute by event.kind, not hardcoded primary",
+  )
+  await live.dispose?.()
+})
+
+test("全冷却：失败关闭，保持虚拟模型不发送给冷却中的模型", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, freeLimitCooldownMs: 60_000, prefer: ["alpha-free"] },
+    models: [model("alpha-free")],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "cool-1" })
+  assert.equal(first.body.model, "alpha-free")
+  await respond(live.hooks, { sessionID: "cool-1", status: 429, body: "FreeUsageLimit", retryAfter: 60 })
+
+  const second = await request(live.hooks, { sessionID: "cool-2" })
+  assert.equal(second.body.model, "free-rotate", "all-cooled pool must fail closed")
+  await live.dispose?.()
+})
+
+// ---- 次要：未知窗口 / XDG ----
+test("窗口：上下文未知的模型不被选中", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, contextReserve: 100, prefer: ["unknown-window", "big-free"] },
+    models: [model("unknown-window", { limit: {} }), model("big-free", { limit: { context: 200_000, output: 32_000 } })],
+  })
+  const live = await env.start()
+  const result = await request(live.hooks, { sessionID: "window" })
+  assert.equal(result.body.model, "big-free")
+  await respond(live.hooks, { sessionID: "window" })
+  await live.dispose?.()
+
+  const onlyUnknown = isolate(t, {
+    config: { explore: 0, contextReserve: 100 },
+    models: [model("unknown-only", { limit: {} })],
+  })
+  const liveUnknown = await onlyUnknown.start()
+  const blocked = await request(liveUnknown.hooks, { sessionID: "window-2" })
+  assert.equal(blocked.body.model, "free-rotate", "unknown context must fail closed")
+  await liveUnknown.dispose?.()
+})
+
+test("XDG：仅项目配置且无 XDG_STATE_HOME 时不写项目目录", async (t) => {
+  const env = isolate(t, { config: { explore: 0 }, models: [], stateEnv: false })
+  const live = await env.start()
+  assert.equal(fs.existsSync(path.join(env.project, ".opencode", "free-rotate.log")), false)
+  assert.equal(fs.existsSync(path.join(env.project, ".opencode", "free-rotate.cooldowns.json")), false)
+  assert.equal(fs.existsSync(path.join(env.homeStateDir, "free-rotate.log")), true)
+  await live.dispose?.()
+})
