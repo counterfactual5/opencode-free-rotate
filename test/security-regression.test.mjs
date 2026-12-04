@@ -14,7 +14,7 @@ import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 const pluginPath = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "index.js")).href
-const { default: plugin, readCooldowns } = await import(pluginPath)
+const { default: plugin, classifyProviderError, readCooldowns } = await import(pluginPath)
 
 const model = (id, extra = {}) => ({
   id,
@@ -363,5 +363,83 @@ test("XDG：仅项目配置且无 XDG_STATE_HOME 时不写项目目录", async (
   assert.equal(fs.existsSync(path.join(env.project, ".opencode", "free-rotate.log")), false)
   assert.equal(fs.existsSync(path.join(env.project, ".opencode", "free-rotate.cooldowns.json")), false)
   assert.equal(fs.existsSync(path.join(env.homeStateDir, "free-rotate.log")), true)
+  await live.dispose?.()
+})
+
+// ---- 6. 模型不可用：400 Model is unavailable => 冷却并切换下一个免费模型 ----
+test("响应 400 Model is unavailable：冷却该模型并切换到下一个免费模型", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["alpha-free", "beta-free"], unavailableCooldownMs: 5_000 },
+    models: [model("alpha-free"), model("beta-free")],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "unavail-1" })
+  assert.equal(first.body.model, "alpha-free")
+  await respond(live.hooks, { sessionID: "unavail-1", status: 400, body: "Upstream request failed: Model is unavailable." })
+  const cooled = readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json"))
+  assert.equal(cooled.has("alpha-free"), true, "unavailable model must be cooled")
+  const rec = cooled.get("alpha-free")
+  assert.equal(rec.reason, "model-unavailable", "cooldown reason must be model-unavailable")
+  assert.ok(rec.until > Date.now() + 1_000, `unavailable cooldown should be set, got ${rec.until - Date.now()}ms`)
+
+  const second = await request(live.hooks, { sessionID: "unavail-2" })
+  assert.equal(second.body.model, "beta-free", "must rotate to the next free model")
+  await respond(live.hooks, { sessionID: "unavail-2" })
+  await live.dispose?.()
+})
+
+test("分类器：只对精确的不可用消息生效", () => {
+  assert.equal(classifyProviderError("Model is unavailable."), "model-unavailable")
+  assert.equal(classifyProviderError("Upstream request failed: Model is unavailable."), "model-unavailable")
+  assert.equal(classifyProviderError(JSON.stringify({ error: { message: "Model is unavailable." } })), "model-unavailable")
+  assert.equal(classifyProviderError({ error: { message: "Model is unavailable." } }), "model-unavailable")
+  assert.equal(classifyProviderError("Bad Request"), "unknown")
+  assert.equal(classifyProviderError("Model is unavailable due to bad input"), "unknown")
+  assert.equal(classifyProviderError({ code: "model_unavailable" }), "unknown")
+  assert.equal(classifyProviderError(null), "unknown")
+})
+
+test("响应 400 普通错误：不冷却不旋转", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["alpha-free", "beta-free"] },
+    models: [model("alpha-free"), model("beta-free")],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "bad-1" })
+  assert.equal(first.body.model, "alpha-free")
+  await respond(live.hooks, { sessionID: "bad-1", status: 400, body: "invalid request" })
+  assert.equal(readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).size, 0)
+
+  const second = await request(live.hooks, { sessionID: "bad-2" })
+  assert.equal(second.body.model, "alpha-free", "a plain 400 must not rotate away from the model")
+  await respond(live.hooks, { sessionID: "bad-2" })
+  await live.dispose?.()
+})
+
+test("retry 先于响应且消息通用时：不重试也不误冷却（已知有序依赖）", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["alpha-free", "beta-free"] },
+    models: [model("alpha-free"), model("beta-free")],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "order-1" })
+  assert.equal(first.body.model, "alpha-free")
+
+  const retryBeforeResponse = {
+    sessionID: "order-1",
+    kind: "primary",
+    attempt: 1,
+    model: { providerID: "opencode", id: "free-rotate" },
+    error: { status: 400, type: "invalid-request", message: "Bad Request" },
+  }
+  await live.hooks.retry(retryBeforeResponse)
+  assert.notEqual(retryBeforeResponse.decision?.retry, true, "generic retry message must not trigger model-unavailable retry")
+
+  await respond(live.hooks, { sessionID: "order-1", status: 400, body: "Model is unavailable." })
+  assert.equal(readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).size, 0, "must not cool when retry already consumed record")
+
+  const second = await request(live.hooks, { sessionID: "order-2" })
+  assert.equal(second.body.model, "alpha-free", "must not rotate away on ambiguous ordering")
+  await respond(live.hooks, { sessionID: "order-2" })
   await live.dispose?.()
 })

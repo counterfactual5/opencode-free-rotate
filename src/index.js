@@ -6,7 +6,8 @@ import path from "path"
 // 保留：视觉过滤、上下文过滤、会话粘性、失败冷却 + 换模型、gzip 请求体解压。
 // 可选配置：项目 .opencode/free-rotate.json 或 ~/.config/opencode/free-rotate.json，
 // 只读 autoModelID / shortCooldownMs / freeLimitCooldownMs / retryDelayMs /
-// contextReserve / catalogTtlMs / explore / prefer / exclude；tiers 等旧字段忽略。
+// contextReserve / catalogTtlMs / explore / prefer / exclude / unavailableCooldownMs；
+// tiers 等旧字段忽略。
 
 const DEFAULTS = {
   autoModelID: "free-rotate",
@@ -18,6 +19,27 @@ const DEFAULTS = {
   explore: 0.1,
   prefer: [],
   exclude: [],
+  unavailableCooldownMs: 30 * 60_000,
+}
+
+// 只有有证据支持的错误文本才被当作模型级故障：不从泛化状态码或
+// 未文档化错误码推断；只对明确的 "Model is unavailable" 消息生效。
+export function classifyProviderError(value) {
+  if (typeof value === "string") {
+    try {
+      return classifyProviderError(JSON.parse(value))
+    } catch {}
+    return /^(?:Upstream request failed:\s*)?Model is unavailable[.!]?$/i.test(value.trim())
+      ? "model-unavailable"
+      : "unknown"
+  }
+  if (!value || typeof value !== "object") return "unknown"
+  for (const message of [value.error?.message, value.message]) {
+    if (typeof message === "string" && classifyProviderError(message) === "model-unavailable") {
+      return "model-unavailable"
+    }
+  }
+  return "unknown"
 }
 
 // 粗略 token 估算：中日韩字符约 1.5 字符/token，其余约 4 字符/token。
@@ -310,6 +332,11 @@ export default {
       explore: userCfg.explore ?? DEFAULTS.explore,
       prefer: Array.isArray(userCfg.prefer) ? userCfg.prefer : DEFAULTS.prefer,
       exclude: Array.isArray(userCfg.exclude) ? userCfg.exclude : DEFAULTS.exclude,
+      unavailableCooldownMs: typeof userCfg.unavailableCooldownMs === "number" &&
+        Number.isFinite(userCfg.unavailableCooldownMs) &&
+        userCfg.unavailableCooldownMs > 0
+        ? userCfg.unavailableCooldownMs
+        : DEFAULTS.unavailableCooldownMs,
     }
 
     const log = (msg) => {
@@ -604,10 +631,12 @@ export default {
           // 保留一小段成功窗口：流内错误仍会走 retry hook 记录冷却；随后由 sweep 释放。
           return
         }
+        // retry 可能已先消费该记录（先到的 retry 不再重复处理响应）。
+        if (rec.done) return
         rec.done = true
         removePending(key, rec)
         let message = ""
-        if (res.status === 429) {
+        if (res.status === 429 || res.status === 400) {
           try {
             message = await res.clone().text()
           } catch {}
@@ -617,6 +646,16 @@ export default {
           const freeLimit = /FreeUsageLimit/i.test(message)
           const until = freeLimit ? (retryAfter ?? nextUtcMidnight()) : (retryAfter ?? Date.now() + cfg.shortCooldownMs)
           setCooldown(rec.model, until, freeLimit ? "FreeUsageLimit" : "http-429")
+        } else if (res.status === 400 && classifyProviderError(message) === "model-unavailable") {
+          // 上游明确该模型不可用：隔离一段时间，并保留归因给 retry，以便有限重试
+          // 到下一个免费模型；普通 400 不冷却也不重试。
+          setCooldown(rec.model, Date.now() + cfg.unavailableCooldownMs, "model-unavailable")
+          rec.done = false
+          rec.ok = true
+          rec.unavailable = true
+          const list = pending.get(key) ?? []
+          list.push(rec)
+          pending.set(key, list)
         } else if (res.status >= 500) {
           setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `http-${res.status}`)
         } else {
@@ -639,6 +678,9 @@ export default {
         const key = pendingKey(event.sessionID, event.kind)
         const { rec, ambiguous } = findPending(event, key, { includeOk: true })
         if (!rec && ambiguous) pending.delete(key)
+        // 响应钩子可能已将可归因的模型标为不可用并冷却；retry 先于响应到达时，
+        // 仅凭通用错误文本无法判定，这里再读取响应钩子已记录的不可用标记。
+        const unavailable = status === 400 && !!rec && (classifyProviderError(e.message) === "model-unavailable" || rec?.unavailable)
         if (rec && !rec.done) {
           rec.done = true
           removePending(key, rec)
@@ -647,6 +689,8 @@ export default {
             setCooldown(rec.model, until, "rate-limit")
           } else if (status >= 500) {
             setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `retry-${e.type ?? status}`)
+          } else if (unavailable && !rec.unavailable) {
+            setCooldown(rec.model, Date.now() + cfg.unavailableCooldownMs, "model-unavailable")
           }
           // 4xx 客户端错误不冷却模型：换模型也修不好坏请求，只会逐次污染整个池。
         }
@@ -662,7 +706,9 @@ export default {
           // 408 只重试一次：给短冷却既避免无限重试，又不会把模型长期逐出池子。
           if (rec) setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, "request-timeout")
           event.decision = { retry: true, delay: cfg.retryDelayMs }
-        } else if (retryable) event.decision = { retry: true, delay: cfg.retryDelayMs }
+        } else if (retryable || (unavailable && Number.isInteger(event.attempt) && event.attempt <= (catalog?.length ?? 0))) {
+          event.decision = { retry: true, delay: cfg.retryDelayMs }
+        }
       },
       { providerID: "opencode" },
     )

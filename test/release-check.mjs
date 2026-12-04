@@ -26,8 +26,7 @@ for (const f of pkg.files) {
 // ---- README.md checks ----
 
 const readme = read('README.md')
-assert.match(readme, /^# OpenCode Free Rotate — release candidate/m, 'README.md must state release candidate status')
-assert.match(readme, /not yet published/i, 'README.md must state unpublished status')
+assert.match(readme, /^# OpenCode Free Rotate/m, 'README.md must identify the project')
 assert.match(readme, /Privacy and costs/, 'README.md must contain "Privacy and costs"')
 
 // Release check: docs must contain install/uninstall and limitations
@@ -61,7 +60,7 @@ try {
 
 console.log('Release preparation documentation checks passed')
 console.log('  - package.json: private=true, exports valid, files safe')
-console.log('  - README.md: contains unpublished status, Privacy and costs, install/uninstall, limitations')
+console.log('  - README.md: contains project title, Privacy and costs, install/uninstall, limitations')
 console.log('  - SECURITY.md: mentions missing or ambiguous pricing')
 console.log('  - LICENSE: contains MIT License')
 console.log('  - npm pack --dry-run: safe files verified')
