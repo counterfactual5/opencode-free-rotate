@@ -1,6 +1,6 @@
 {
   "name": "opencode-free-rotate",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "description": "Opt-in virtual OpenCode model that rotates only explicitly free models",
@@ -15,7 +15,9 @@
     "SECURITY.md",
     "LICENSE"
   ],
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "test": "node --test test/install.test.mjs test/release-check.mjs test/router.test.mjs test/registration.test.mjs test/security-regression.test.mjs test/provider-error.test.mjs",
     "test:registration": "node --test test/registration.test.mjs"
