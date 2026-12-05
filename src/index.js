@@ -100,15 +100,27 @@ export function estimateTokens(messages) {
   let text = ""
   let attachmentTokens = 0
   for (const msg of messages ?? []) {
-    const parts = Array.isArray(msg?.content) ? msg.content : typeof msg?.content === "string" ? [{ type: "text", text: msg.content }] : []
+    const parts = Array.isArray(msg?.content) ? msg.content : msg?.content != null ? [msg.content] : []
     for (const p of parts) {
       if (typeof p === "string") text += p
       else if (p && typeof p === "object") {
-        if (typeof p.text === "string") text += p.text
-        if (partNeedsVision(p)) attachmentTokens += IMAGE_TOKEN_ESTIMATE
+        if (partNeedsVision(p)) {
+          // Do not count encoded attachment data as text as well as an image.
+          if (typeof p.text === "string") text += p.text
+          attachmentTokens += IMAGE_TOKEN_ESTIMATE
+        } else if (p.type === "text" || p.type === "input_text" || p.type === "output_text") {
+          if (typeof p.text === "string") text += p.text
+        } else {
+          // Tool calls/results may contain nested objects or JSON argument strings.
+          // Serialize once, including structural overhead, rather than counting both
+          // their text field and the enclosing object.
+          text += JSON.stringify(p)
+        }
       }
     }
     if (typeof msg?.tool_calls === "string") text += msg.tool_calls
+    else if (msg?.tool_calls != null) text += JSON.stringify(msg.tool_calls)
+    if (msg?.function_call != null) text += typeof msg.function_call === "string" ? msg.function_call : JSON.stringify(msg.function_call)
   }
   return countTokens(text) + attachmentTokens
 }
@@ -203,8 +215,8 @@ function writeJsonAtomic(file, data) {
 }
 
 // 多进程（Warp / 多窗口）共享冷却文件：用目录锁把 read→merge→rename 串行化，
-// 避免两个进程交错读旧值导致丢条目。抢不到锁时限时等待，超时后降级为原来的
-// 尽力合并（不比旧实现更差），过期锁按 mtime 清理以防崩溃残留。
+// 避免两个进程交错读旧值导致丢条目。抢不到锁时限时等待并放弃写入；
+// 过期锁按 mtime 清理以防崩溃残留。
 const LOCK_TRIES = 20
 const LOCK_WAIT_MS = 2
 const LOCK_STALE_MS = 2_000
@@ -232,34 +244,65 @@ function acquireDirLock(dir) {
   return false
 }
 
-// 先读后合并再原子 rename：多进程各自只追加/延长自己的条目，不会清空别人的冷却。
-export function writeCooldown(file, model, until, reason, now = Date.now()) {
-  const lock = `${file}.lock`
-  const locked = (() => {
-    try {
-      return acquireDirLock(lock)
-    } catch {
-      return false
-    }
-  })()
+const MAX_UNAVAILABLE_MS = 24 * 60 * 60_000
+
+// History survives expired cooldowns. Bound it separately so abandoned models cannot grow the file forever.
+function readUnavailableHistory(file) {
   try {
-    const merged = readCooldowns(file, now)
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"))
+    const entries = Object.entries(isObject(raw?.unavailableHistory) ? raw.unavailableHistory : {})
+      .filter(([, r]) => Number.isSafeInteger(r?.count) && r.count > 0 && Number.isFinite(r?.until) && Number.isFinite(r?.failedAt))
+      .sort((a, b) => b[1].failedAt - a[1].failedAt).slice(0, MAX_COOLDOWN_ENTRIES)
+    return new Map(entries)
+  } catch { return new Map() }
+}
+
+// All updates, including success resets, share the same lock. Never write without it:
+// an unlocked read-modify-write can resurrect history or lose another process's update.
+function updateCooldownFile(file, now, update) {
+  const lock = `${file}.lock`
+  if (!acquireDirLock(lock)) throw new Error("cooldown lock unavailable")
+  try {
+    const cooldowns = readCooldowns(file, now)
+    const history = readUnavailableHistory(file)
+    const result = update(cooldowns, history)
+    const entries = [...cooldowns].sort((a, b) => b[1].until - a[1].until).slice(0, MAX_COOLDOWN_ENTRIES)
+    const histories = [...history].sort((a, b) => b[1].failedAt - a[1].failedAt).slice(0, MAX_COOLDOWN_ENTRIES)
+    writeJsonAtomic(file, { version: 1, updatedAt: new Date(now).toISOString(), cooldowns: Object.fromEntries(entries), unavailableHistory: Object.fromEntries(histories) })
+    return { cooldowns: new Map(entries), result }
+  } finally {
+    try { fs.rmdirSync(lock) } catch {}
+  }
+}
+
+export function recordUnavailable(file, model, baseMs, now = Date.now(), requestStartedAt = now) {
+  return updateCooldownFile(file, now, (cooldowns, history) => {
+    const prev = history.get(model)
+    // A failure already in flight during this cooling period belongs to that period.
+    const samePeriod = prev && (prev.until > now || requestStartedAt < prev.until)
+    const count = samePeriod ? prev.count : Math.min((prev?.count ?? 0) + 1, 53)
+    const until = samePeriod ? prev.until : now + Math.min(MAX_UNAVAILABLE_MS, baseMs * 2 ** (count - 1))
+    history.set(model, { count, until, failedAt: now })
+    const current = cooldowns.get(model)
+    if (!current || current.until < until) cooldowns.set(model, { until, reason: "model-unavailable" })
+    return until
+  })
+}
+
+export function clearUnavailableHistory(file, model, requestStartedAt, now = Date.now()) {
+  return updateCooldownFile(file, now, (_cooldowns, history) => {
+    const prev = history.get(model)
+    // A response from an older concurrent request must not erase a newer failure.
+    if (prev && prev.failedAt < requestStartedAt) history.delete(model)
+  })
+}
+
+// 先读后合并再原子 rename：多进程各自只追加/延长自己的条目。
+export function writeCooldown(file, model, until, reason, now = Date.now()) {
+  return updateCooldownFile(file, now, (merged) => {
     const prev = merged.get(model)
     if (!prev || prev.until < until) merged.set(model, { until, reason })
-    const entries = [...merged.entries()].sort((a, b) => b[1].until - a[1].until).slice(0, MAX_COOLDOWN_ENTRIES)
-    writeJsonAtomic(file, {
-      version: 1,
-      updatedAt: new Date(now).toISOString(),
-      cooldowns: Object.fromEntries(entries),
-    })
-    return new Map(entries)
-  } finally {
-    if (locked) {
-      try {
-        fs.rmdirSync(lock)
-      } catch {}
-    }
-  }
+  }).cooldowns
 }
 
 // 只清理已完成或明显超时的请求；新近仍进行中的请求保留。
@@ -551,16 +594,21 @@ export default {
       return null
     }
 
-    const setCooldown = (model, until, reason) => {
+    const setCooldown = (model, until, reason, requestStartedAt) => {
       const now = Date.now()
-      cooldown.set(model, { until, reason })
       try {
-        for (const [m, rec] of writeCooldown(cooldownFile, model, until, reason, now)) {
+        const update = reason === "model-unavailable"
+          ? recordUnavailable(cooldownFile, model, cfg.unavailableCooldownMs, now, requestStartedAt ?? now)
+          : { cooldowns: writeCooldown(cooldownFile, model, until, reason, now) }
+        if (reason === "model-unavailable") until = update.result
+        for (const [m, rec] of update.cooldowns) {
           const cur = cooldown.get(m)
           if (!cur || cur.until < rec.until) cooldown.set(m, rec)
         }
         cooldownAt = now
       } catch (e) {
+        const cur = cooldown.get(model)
+        if (!cur || cur.until < until) cooldown.set(model, { until, reason })
         log(`COOLDOWN_PERSIST_ERROR ${e?.message ?? e}`)
       }
       log(`COOLDOWN ${model} until ${new Date(until).toISOString()} (${reason})`)
@@ -684,6 +732,11 @@ export default {
         }
         const res = event.response
         if (res.ok) {
+          try {
+            clearUnavailableHistory(cooldownFile, rec.model, rec.at)
+          } catch (e) {
+            log(`COOLDOWN_PERSIST_ERROR ${e?.message ?? e}`)
+          }
           rec.ok = true
           rec.at = Date.now()
           // 保留一小段成功窗口：流内错误仍会走 retry hook 记录冷却；随后由 sweep 释放。
@@ -707,7 +760,7 @@ export default {
         } else if (res.status === 400 && classifyProviderError(message) === "model-unavailable") {
           // 上游明确该模型不可用：隔离一段时间，并保留归因给 retry，以便有限重试
           // 到下一个免费模型；普通 400 不冷却也不重试。
-          setCooldown(rec.model, Date.now() + cfg.unavailableCooldownMs, "model-unavailable")
+          setCooldown(rec.model, Date.now() + cfg.unavailableCooldownMs, "model-unavailable", rec.at)
           rec.done = false
           rec.ok = true
           rec.unavailable = true
@@ -752,7 +805,7 @@ export default {
           } else if (status >= 500) {
             setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `retry-${e.type ?? status}`)
           } else if (unavailable && !rec.unavailable) {
-            setCooldown(rec.model, Date.now() + cfg.unavailableCooldownMs, "model-unavailable")
+            setCooldown(rec.model, Date.now() + cfg.unavailableCooldownMs, "model-unavailable", rec.at)
           }
           // 4xx 客户端错误不冷却模型：换模型也修不好坏请求，只会逐次污染整个池。
         }

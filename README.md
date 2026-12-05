@@ -66,7 +66,15 @@ adjust compaction without a restart. A reload only happens when the computed
 value actually changes.
 
 `unavailableCooldownMs` must be a positive finite number; invalid values use
-the 30-minute default. The classifier recognizes the observed exact error
+the 30-minute default. This is the initial duration, capped at 24 hours; each
+subsequent unavailable failure after expiry doubles it, up to 24 hours. Failures
+within the same cooling period do not extend it. History is kept across expiry
+and restart (up to 200 recently failed models); an attributable successful HTTP
+response resets it unless a newer concurrent failure was observed. Resetting
+history does not remove an active cooldown. Processes serialize state updates
+with a directory lock; on lock contention or storage errors persistence is
+best-effort and the current process still cools the model locally. A successful
+HTTP response may precede a later streaming error. The classifier recognizes the observed exact error
 message in plain text or a JSON `error.message`; generic status codes and
 undocumented error codes alone are not treated as model failures.
 
