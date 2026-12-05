@@ -1,6 +1,6 @@
 {
   "name": "opencode-free-rotate",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "private": true,
   "type": "module",
   "description": "Opt-in virtual OpenCode model that rotates only explicitly free models",

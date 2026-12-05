@@ -5,8 +5,8 @@ eligible free OpenCode models, keeps a session on its selected model, and
 handles provider limits with cooldowns. It is not an OpenCode Go subscription
 router and never falls back to a paid model.
 
-Published as GitHub releases; install with `opencode plugin add
-'github:counterfactual5/opencode-free-rotate#v0.2.1'`.
+The package is private and is not published to npm. See [Install](#install)
+for the Git release and local-directory options.
 
 ## Verified behavior
 
@@ -24,12 +24,11 @@ Published as GitHub releases; install with `opencode plugin add
 - Retry hooks cannot bypass OpenCode's [built-in maximum attempt count](https://opencode.ai/docs/build/plugins/server/#retry-policy).
   The host may stop before all eligible free models have been tried; no full-pool
   traversal is guaranteed. Later plugins can also override retry decisions.
-- Dynamic context window: the virtual model advertises the largest `context`
-  among free models that are in the live catalog and not cooling down, capped by
-  `contextLimit`. When the pool changes it is re-announced with
-  `ctx.model.reload()`, so OpenCode sees the new window without a restart. The
-  output limit is not managed separately; existing numeric request limits are
-  capped at the selected model's output limit.
+- Context-aware routing estimates prompt tokens and filters models against their
+  known context window plus `contextReserve`. The advertised virtual-model limits
+  are not automatically refreshed as the free pool or cooldowns change; see
+  [Context limits](#context-limits). Existing numeric request output limits are
+  capped at the selected model's known output limit.
 - Overflow hand-off: when no free model can fit the current prompt, the widest
   still-available model (never a cooling one) is attempted so OpenCode's own
   overflow recovery — automatic compaction plus one retry — can run. The model is
@@ -45,25 +44,21 @@ global OpenCode config directory (`~/.config/opencode/free-rotate.json`):
 
 ```json
 {
-  "contextLimit": 1048576,
+  "contextReserve": 32000,
   "unavailableCooldownMs": 1800000,
   "prefer": ["deepseek-v4.1-flash-free"],
   "exclude": ["some-free-model"]
 }
 ```
 
-The virtual model advertises a **dynamic context window**, not a fixed one: the
-largest `context` among free models that are currently available (in the live
-catalog and not cooling down), capped by `contextLimit` (default `1048576`).
-When no free model is available it advertises the cap, and never routes to a
-paid model. The output limit is left to OpenCode's default. Existing numeric
-request limits are reduced if they exceed the chosen model's known output limit;
-smaller limits are not increased and missing limits are left unchanged.
+## Context limits
 
-The window is re-announced through `ctx.model.reload()` when the pool changes —
-catalog refresh, a cooldown starting (429/5xx) or expiring — so OpenCode can
-adjust compaction without a restart. A reload only happens when the computed
-value actually changes.
+Routing uses each model's declared context window and `contextReserve` (default
+32000). If no eligible model fits, the widest non-cooling compatible model is
+selected for the host's overflow recovery. The virtual model's advertised limits
+are set at registration and are not refreshed when the pool or cooldowns change.
+Existing numeric request output limits are reduced if they exceed the chosen
+model's known output limit; smaller or missing limits are left unchanged.
 
 `unavailableCooldownMs` must be a positive finite number; invalid values use
 the 30-minute default. This is the initial duration, capped at 24 hours; each
@@ -81,7 +76,9 @@ undocumented error codes alone are not treated as model failures.
 Other keys: `shortCooldownMs`, `freeLimitCooldownMs`, `retryDelayMs`,
 `contextReserve`, `catalogTtlMs`, `explore`, `prefer`, `exclude`.
 
-## Install (local directory, verified)
+## Install
+
+### Local directory
 
 ```bash
 # From this repository's directory, into your OpenCode config:
@@ -99,7 +96,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.2.1'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.3.2'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 
