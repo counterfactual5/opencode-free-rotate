@@ -14,7 +14,7 @@ import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 const pluginPath = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "index.js")).href
-const { default: plugin, classifyProviderError, readCooldowns } = await import(pluginPath)
+const { default: plugin, classifyProviderError, isContextOverflow, readCooldowns } = await import(pluginPath)
 
 const model = (id, extra = {}) => ({
   id,
@@ -170,7 +170,7 @@ test("图片 token：图片按真实数量级估算，不能绕过上下文过�
   })
   const live = await env.start()
   const result = await request(live.hooks, { sessionID: "tiny", body: imageBody() })
-  assert.equal(result.body.model, "free-rotate", "image must not fit a 3k window")
+  assert.equal(result.body.model, "tiny-vision", "image must not bypass the token estimate; the small vision model is attempted for host compaction")
   await live.dispose?.()
 })
 
@@ -441,5 +441,103 @@ test("retry 先于响应且消息通用时：不重试也不误冷却（已知�
   const second = await request(live.hooks, { sessionID: "order-2" })
   assert.equal(second.body.model, "alpha-free", "must not rotate away on ambiguous ordering")
   await respond(live.hooks, { sessionID: "order-2" })
+  await live.dispose?.()
+})
+
+test("上下文：长对话限流后可切换到任何容量足够的模型", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, contextReserve: 100, prefer: ["huge-free", "mid-free", "small-free"] },
+    models: [
+      model("small-free", { limit: { context: 200_000, output: 32_000 } }),
+      model("mid-free", { limit: { context: 262_144, output: 32_000 } }),
+      model("huge-free", { limit: { context: 1_048_576, output: 131_072 } }),
+    ],
+  })
+  const live = await env.start()
+  // The current estimator counts four ASCII characters as one token: 220,000 tokens.
+  const longBody = { model: "free-rotate", messages: [{ role: "user", content: "x".repeat(880_000) }] }
+  const long = await request(live.hooks, { sessionID: "ctx-long", body: longBody })
+  assert.equal(long.body.model, "huge-free")
+  await respond(live.hooks, { sessionID: "ctx-long", status: 429, body: "FreeUsageLimit", retryAfter: 60 })
+
+  const next = await request(live.hooks, { sessionID: "ctx-long", body: longBody })
+  assert.equal(next.body.model, "mid-free", "an intermediate window that fits must remain eligible")
+  await respond(live.hooks, { sessionID: "ctx-long", status: 429, body: "FreeUsageLimit", retryAfter: 60 })
+
+  const blocked = await request(live.hooks, { sessionID: "ctx-long", body: longBody })
+  assert.equal(blocked.body.model, "small-free", "host compaction gets a chance on the widest remaining model")
+  const shortBody = { model: "free-rotate", messages: [{ role: "user", content: "hello" }] }
+  const short = await request(live.hooks, { sessionID: "ctx-short", body: shortBody })
+  assert.equal(short.body.model, "small-free", "short requests may use any available model that fits")
+  await live.dispose?.()
+})
+
+test("上下文：按模型实际窗口与预留量判断边界", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, contextReserve: 100, prefer: ["exact-free", "larger-free"] },
+    models: [
+      model("exact-free", { limit: { context: 200_100, output: 32_000 } }),
+      model("larger-free", { limit: { context: 300_000, output: 32_000 } }),
+    ],
+  })
+  const live = await env.start()
+  const body = (chars) => ({ model: "free-rotate", messages: [{ role: "user", content: "x".repeat(chars) }] })
+  const exact = await request(live.hooks, { sessionID: "ctx-exact", body: body(800_000) })
+  assert.equal(exact.body.model, "exact-free", "a window equal to estimated input plus reserve fits")
+  const overflow = await request(live.hooks, { sessionID: "ctx-over", body: body(800_004) })
+  assert.equal(overflow.body.model, "larger-free", "one extra estimated token requires a larger fitting window")
+  await live.dispose?.()
+})
+
+test("上下文溢出：没有装得下的模型时交给最宽模型触发宿主的压缩恢复", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, contextReserve: 100, prefer: ["big-free", "small-free"] },
+    models: [
+      model("big-free", { limit: { context: 100_000, output: 32_000 } }),
+      model("small-free", { limit: { context: 16_000, output: 8_000 } }),
+    ],
+  })
+  const live = await env.start()
+  // 600k ASCII chars ≈ 150k estimated tokens: neither window fits.
+  const body = { model: "free-rotate", messages: [{ role: "user", content: "x".repeat(600_000) }] }
+  const first = await request(live.hooks, { sessionID: "overflow-1", body })
+  assert.equal(first.body.model, "big-free", "widest available window wins the overflow attempt")
+  await respond(live.hooks, { sessionID: "overflow-1", status: 429, body: "FreeUsageLimit", retryAfter: 60 })
+  const next = await request(live.hooks, { sessionID: "overflow-1", body })
+  assert.equal(next.body.model, "small-free", "must attempt the widest remaining model for host compaction")
+  await live.dispose?.()
+})
+
+test("上下文溢出：400 超长不冷却模型，压缩由宿主处理", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, contextReserve: 100, prefer: ["small-free", "big-free"] },
+    models: [model("small-free", { limit: { context: 16_000, output: 8_000 } })],
+  })
+  const live = await env.start()
+  const body = { model: "free-rotate", messages: [{ role: "user", content: "x".repeat(80_000) }] }
+  const first = await request(live.hooks, { sessionID: "overflow-2", body })
+  assert.equal(first.body.model, "small-free")
+  await respond(live.hooks, {
+    sessionID: "overflow-2",
+    status: 400,
+    body: "This model's maximum context length is 12000 tokens. However, your messages resulted in 25000 tokens.",
+  })
+  const again = await request(live.hooks, { sessionID: "overflow-2b", body })
+  assert.equal(again.body.model, "small-free", "context overflow must not cool the model")
+  assert.equal(isContextOverflow("maximum context length exceeded"), true)
+  assert.equal(isContextOverflow("context_length_exceeded"), true)
+  assert.equal(isContextOverflow("free usage limit reached"), false)
+  assert.equal(isContextOverflow("Model is unavailable."), false)
+  await live.dispose?.()
+})
+
+test("上下文溢出：图片请求没有视觉模型时仍失败关闭", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, contextReserve: 100, prefer: ["text-free"] },
+    models: [model("text-free", { limit: { context: 200_000, output: 32_000 } })],
+  })
+  const live = await env.start()
+  const result = await request(live.hooks, { sessionID: "overflow-img", body: imageBody() })
+  assert.equal(result.body.model, "free-rotate", "text-only models must never receive an image request")
   await live.dispose?.()
 })

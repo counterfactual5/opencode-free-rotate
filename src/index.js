@@ -42,6 +42,16 @@ export function classifyProviderError(value) {
   return "unknown"
 }
 
+// Recognize the provider's explicit "prompt is too long" family. The host's
+// overflow recovery (compaction + one retry) keys off these messages, so they
+// must not be treated as a broken model.
+export function isContextOverflow(value) {
+  const text = typeof value === "string" ? value : JSON.stringify(value ?? "")
+  return /context[_ ]length[_ ]exceeded|maximum context length|context length (?:is|exceeded)|input_too_large|prompt is too long|too many tokens|reduce the length of the messages|exceeds the context window|context window (?:is|exceeded)/i.test(
+    text,
+  )
+}
+
 // 粗略 token 估算：中日韩字符约 1.5 字符/token，其余约 4 字符/token。
 export function countTokens(text) {
   if (!text) return 0
@@ -529,8 +539,15 @@ export default {
         }
         return { ...ok[0], why: first ? "first" : "retry-best" }
       }
-      // 所有能力符合的模型都在冷却中：失败关闭，保持虚拟模型不动，
-      // 不把请求发给已知冷却/可能已限流的模型（否则会反复撞墙）。
+      // No model fits the current prompt: send it to the widest available model
+      // so the host's overflow recovery (compaction + one retry) can take over.
+      // Cooling models are never selected here.
+      const overflow = models
+        .filter((m) => !(cooldown.get(m.id)?.until > now))
+        .filter((m) => (!hasImage || m.vision) && Number(m.context) > 0)
+        .sort((a, b) => (b.context ?? 0) - (a.context ?? 0))
+      if (overflow.length) return { ...overflow[0], why: "overflow", overflow: true }
+      // Empty pool or every candidate cooling: fail closed and leave the virtual model untouched.
       return null
     }
 
@@ -586,6 +603,9 @@ export default {
         if (!choice) {
           log(`NO_MODEL kind=${event.kind} img=${hasImage} need=${need} free=${models.length}; leaving virtual model untouched`)
           return
+        }
+        if (choice.overflow) {
+          log(`OVERFLOW need=${need} -> ${choice.id} (window=${choice.context}); rely on host compaction and one retry`)
         }
 
         // 按强度就近映射：high 没有时向上找 xhigh/max，向下找 medium/low…
@@ -694,6 +714,11 @@ export default {
           const list = pending.get(key) ?? []
           list.push(rec)
           pending.set(key, list)
+        } else if (res.status === 400 && isContextOverflow(message)) {
+          // Prompt too long: the model is fine. Leave it eligible and clear the
+          // sticky choice so the host's compaction + retry can pick again.
+          log(`RESPONSE_CONTEXT_OVERFLOW model=${rec.model}; no cooldown, host compaction handles it`)
+          if (sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
         } else if (res.status >= 500) {
           setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `http-${res.status}`)
         } else {
@@ -717,6 +742,7 @@ export default {
         // 响应钩子可能已将可归因的模型标为不可用并冷却；retry 先于响应到达时，
         // 仅凭通用错误文本无法判定，这里再读取响应钩子已记录的不可用标记。
         const unavailable = status === 400 && !!rec && (classifyProviderError(e.message) === "model-unavailable" || rec?.unavailable)
+        const overflow = status === 400 && !!rec && isContextOverflow(e.message)
         if (rec && !rec.done) {
           rec.done = true
           removePending(key, rec)
@@ -729,6 +755,9 @@ export default {
             setCooldown(rec.model, Date.now() + cfg.unavailableCooldownMs, "model-unavailable")
           }
           // 4xx 客户端错误不冷却模型：换模型也修不好坏请求，只会逐次污染整个池。
+        }
+        if (overflow) {
+          log(`RETRY_CONTEXT_OVERFLOW model=${rec?.model ?? "?"}; no cooldown, host compaction handles it`)
         }
         // 只有粘性仍指向失败模型时才清除；无可靠归因或多个在途请求时保守不动。
         if (rec && sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)

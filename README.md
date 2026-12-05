@@ -30,6 +30,11 @@ Published as GitHub releases; install with `opencode plugin add
   `ctx.model.reload()`, so OpenCode sees the new window without a restart. The
   output limit is not managed separately; existing numeric request limits are
   capped at the selected model's output limit.
+- Overflow hand-off: when no free model can fit the current prompt, the widest
+  still-available model (never a cooling one) is attempted so OpenCode's own
+  overflow recovery — automatic compaction plus one retry — can run. The model is
+  not cooled on a context-overflow rejection; if compaction fails or the pool is
+  empty, the request still fails closed.
 - Tested offline in isolated environments (unit/integration checks, no real
   inference).
 
