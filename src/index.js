@@ -368,7 +368,15 @@ export default {
             model.name = "Free Rotate"
             model.type = "chat"
             model.capabilities = { tools: true, input: ["text", "image"], output: ["text"] }
-            model.variants = []
+            model.variants = [
+              { id: "none", settings: { reasoningEffort: "none" } },
+              { id: "minimal", settings: { reasoningEffort: "minimal" } },
+              { id: "low", settings: { reasoningEffort: "low" } },
+              { id: "medium", settings: { reasoningEffort: "medium" } },
+              { id: "high", settings: { reasoningEffort: "high" } },
+              { id: "xhigh", settings: { reasoningEffort: "xhigh" } },
+              { id: "max", settings: { reasoningEffort: "max" } },
+            ]
             model.time = { released: 0 }
             model.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
             model.status = "active"
@@ -419,6 +427,7 @@ export default {
           id: m.id,
           context: Number(m.limit?.context) > 0 ? Number(m.limit.context) : null,
           output: Number(m.limit?.output) > 0 ? Number(m.limit.output) : null,
+          variants: (m.variants ?? []).filter((v) => v && typeof v.id === "string").map((v) => ({ id: v.id, settings: v.settings ?? {} })),
           // 只有明确声明 image 输入才算 vision；pdf/video/attachment 不能替代。
           vision: (Array.isArray(m.capabilities?.input) ? m.capabilities.input : []).some((t) => {
             const v = String(t).toLowerCase()
@@ -579,6 +588,35 @@ export default {
           return
         }
 
+        // 按强度就近映射：high 没有时向上找 xhigh/max，向下找 medium/low…
+        const target = models.find((x) => x.id === choice.id)
+        const targetVariants = target?.variants ?? []
+        const requestedVariant = event.model?.variant
+        if (requestedVariant && targetVariants.length) {
+          const ids = targetVariants.map((v) => v?.id ?? v)
+          if (!ids.includes(requestedVariant)) {
+            const order = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+            const want = order.indexOf(requestedVariant)
+            let chosen = null
+            if (want >= 0) {
+              for (let d = 1; d < order.length; d++) {
+                const up = order[want + d], down = order[want - d]
+                if (up && ids.includes(up)) { chosen = up; break }
+                if (down && ids.includes(down)) { chosen = down; break }
+              }
+            }
+            if (!chosen) chosen = ids[0]
+            if (chosen && body && typeof body === "object") {
+              const hit = targetVariants.find((v) => (v?.id ?? v) === chosen)
+              const settings = hit?.settings && typeof hit.settings === "object" ? hit.settings : {}
+              for (const [k, v] of Object.entries(settings)) body[k] = v
+              if (!("reasoningEffort" in settings) && "reasoningEffort" in body) delete body.reasoningEffort
+              if (!("reasoning_effort" in settings) && "reasoning_effort" in body) delete body.reasoning_effort
+              log(`VARIANT remap ${requestedVariant} -> ${chosen} for ${choice.id}`)
+            }
+          }
+        }
+
         body.model = choice.id
         for (const k of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) {
           if (choice.output && typeof body[k] === "number" && body[k] > choice.output) body[k] = choice.output
@@ -659,12 +697,10 @@ export default {
         } else if (res.status >= 500) {
           setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `http-${res.status}`)
         } else {
-          // 4xx（含 400/404/422）通常是请求本身或模型不可用，不是额度问题：
-          // 冷却/轮换只会污染整个免费池，下一次仍会撞同一个错误。
-          log(`RESPONSE_IGNORED status=${res.status} model=${rec.model}; not cooling`)
+          // 4xx 客户端错误（如格式不兼容该模型）：清除 sticky 换下一个模型尝试，但不加入长期冷却。
+          log(`RESPONSE_CLIENT_ERROR status=${res.status} model=${rec.model}; clearing sticky to try next model`)
+          if (sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
         }
-        // 只有粘性仍指向失败的模型时才清除，避免抹掉后到请求的新粘性。
-        if (sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
       },
       { providerID: "opencode" },
     )
