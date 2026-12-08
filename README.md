@@ -19,8 +19,14 @@ for the Git release and local-directory options.
   non-recoverable 4xx neither retried nor cooled, all-cooling fails closed.
 - A 400 explicitly saying `Model is unavailable` cools the attributable free
   model for 30 minutes by default and permits a bounded retry; other 400s are
-  neither retried nor cooled. Ambiguous concurrent failures are not attributed
-  or retried under this exception.
+  neither retried nor cooled unless listed below. Ambiguous concurrent failures
+  are not attributed or retried under this exception.
+- Variant remap: when the requested variant is not offered by the selected
+  model, the nearest supported level is used. Only reasoning-effort fields
+  already present in the request are remapped; the plugin never adds
+  `reasoningEffort` to a request that did not carry one. A 400 that names an
+  unsupported parameter removes that parameter for the session and permits a
+  bounded retry without cooling the model.
 - Retry hooks cannot bypass OpenCode's [built-in maximum attempt count](https://opencode.ai/docs/build/plugins/server/#retry-policy).
   The host may stop before all eligible free models have been tried; no full-pool
   traversal is guaranteed. Later plugins can also override retry decisions.
@@ -96,7 +102,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.3.2'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.3.3'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 

@@ -1,6 +1,6 @@
 {
   "name": "opencode-free-rotate",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "type": "module",
   "description": "Opt-in virtual OpenCode model that rotates only explicitly free models",
@@ -19,7 +19,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test test/backoff.test.mjs test/backoff-integration.test.mjs test/context-boundary.test.mjs test/install.test.mjs test/release-check.mjs test/router.test.mjs test/registration.test.mjs test/security-regression.test.mjs test/provider-error.test.mjs",
+    "test": "node --test test/backoff.test.mjs test/backoff-integration.test.mjs test/context-boundary.test.mjs test/install.test.mjs test/release-check.mjs test/router.test.mjs test/registration.test.mjs test/security-regression.test.mjs test/provider-error.test.mjs test/variant-remap.test.mjs",
     "test:registration": "node --test test/registration.test.mjs"
   }
 }

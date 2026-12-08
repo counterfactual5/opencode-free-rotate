@@ -52,6 +52,79 @@ export function isContextOverflow(value) {
   )
 }
 
+const EFFORT_KEYS = ["reasoningEffort", "reasoning_effort"]
+const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+const UNSUPPORTED_STOPWORDS = new Set([
+  "and", "are", "for", "is", "model", "not", "on", "or", "parameter", "parameters",
+  "request", "supported", "the", "this", "to", "unsupported", "value", "with",
+])
+
+const requestParamName = (value) => {
+  const name = String(value ?? "").trim().replace(/^[`'"“”‘’\s]+|[`'"“”‘’\s.:;,]+$/g, "")
+  return /^[A-Za-z_][A-Za-z0-9_.-]*$/.test(name) ? name : ""
+}
+
+// 解析上游 400 响应里的 "Unsupported parameter(s)" 名单。名字可能被反引号
+// 或单/双引号包裹，也可能直接以逗号分隔；只接受形如请求参数名的 token。
+export function parseUnsupportedParams(value) {
+  const texts = []
+  const collect = (v) => {
+    if (typeof v === "string") {
+      try {
+        const parsed = JSON.parse(v)
+        if (parsed && typeof parsed === "object") return collect(parsed)
+      } catch {}
+      texts.push(v)
+      return
+    }
+    if (!v || typeof v !== "object") return
+    let found = false
+    for (const message of [v.error?.message, v.message]) {
+      if (typeof message === "string") {
+        texts.push(message)
+        found = true
+      }
+    }
+    if (!found) texts.push(JSON.stringify(v))
+  }
+  collect(value)
+  const params = new Set()
+  const marker = /Unsupported parameter(?:\(s\)|s)?\s*:?\s*([^\n\r]*)/gi
+  for (const text of texts) {
+    for (const match of text.matchAll(marker)) {
+      const segment = match[1] ?? ""
+      const wrapped = /[`'"“”‘’]([^`'"“”‘’]+)[`'"“”‘’]/g
+      for (const w of segment.matchAll(wrapped)) {
+        for (const token of String(w[1]).split(/[,;]|\band\b/i)) {
+          const name = requestParamName(token)
+          if (name) params.add(name)
+        }
+      }
+      const remaining = segment.replace(wrapped, ",")
+      for (const part of remaining.split(/[,;]|\band\b/i)) {
+        const token = part.trim().split(/\s+/)[0]
+        const name = requestParamName(token)
+        if (name && !UNSUPPORTED_STOPWORDS.has(name.toLowerCase())) params.add(name)
+      }
+    }
+  }
+  return [...params]
+}
+
+// 变体 id 不匹配时按强度就近查找：优先更强的级别，再退到更弱的级别。
+const nearestVariant = (ids, requested) => {
+  const want = EFFORT_ORDER.indexOf(requested)
+  if (want >= 0) {
+    for (let d = 1; d < EFFORT_ORDER.length; d++) {
+      const up = EFFORT_ORDER[want + d]
+      const down = EFFORT_ORDER[want - d]
+      if (up && ids.includes(up)) return up
+      if (down && ids.includes(down)) return down
+    }
+  }
+  return ids[0] ?? null
+}
+
 // 粗略 token 估算：中日韩字符约 1.5 字符/token，其余约 4 字符/token。
 export function countTokens(text) {
   if (!text) return 0
@@ -170,6 +243,7 @@ const PENDING_TTL_MS = 60 * 60_000 // 超过 1 小时仍无响应的请求视为
 const PENDING_OK_TTL_MS = 5 * 60_000 // 成功响应后留一小段窗口，供流内错误触发 retry 冷却
 const STICKY_TTL_MS = 6 * 60 * 60_000
 const ASSIGNED_TTL_MS = 24 * 60 * 60_000
+const STRIPPED_TTL_MS = 6 * 60 * 60_000
 const MAX_TRACKED_SESSIONS = 2_000
 
 const isObject = (v) => v && typeof v === "object" && !Array.isArray(v)
@@ -306,11 +380,12 @@ export function writeCooldown(file, model, until, reason, now = Date.now()) {
 }
 
 // 只清理已完成或明显超时的请求；新近仍进行中的请求保留。
-export function sweepMemory({ pending, sticky, assigned }, now = Date.now(), limits = {}) {
+export function sweepMemory({ pending, sticky, assigned, stripped }, now = Date.now(), limits = {}) {
   const pendingTtlMs = limits.pendingTtlMs ?? PENDING_TTL_MS
   const pendingOkTtlMs = limits.pendingOkTtlMs ?? PENDING_OK_TTL_MS
   const stickyTtlMs = limits.stickyTtlMs ?? STICKY_TTL_MS
   const assignedTtlMs = limits.assignedTtlMs ?? ASSIGNED_TTL_MS
+  const strippedTtlMs = limits.strippedTtlMs ?? STRIPPED_TTL_MS
   const maxSessions = limits.maxSessions ?? MAX_TRACKED_SESSIONS
   for (const [key, value] of pending) {
     const list = Array.isArray(value) ? value : [value]
@@ -329,6 +404,12 @@ export function sweepMemory({ pending, sticky, assigned }, now = Date.now(), lim
   }
   while (sticky.size > maxSessions) sticky.delete(sticky.keys().next().value)
   while (assigned.size > maxSessions) assigned.delete(assigned.keys().next().value)
+  if (stripped) {
+    for (const [key, rec] of stripped) {
+      if (!rec || now - (rec.at ?? 0) > strippedTtlMs) stripped.delete(key)
+    }
+    while (stripped.size > maxSessions) stripped.delete(stripped.keys().next().value)
+  }
 }
 
 // 只接受 opencode 主目录里的明确零价模型：
@@ -518,6 +599,16 @@ export default {
     const pending = new Map() // `${sessionID}:${kind}` -> [{ model, reqId, done, ok, at }]
     // 已分配过模型的会话：重试时不探索，确定性选下一个最优
     const assigned = new Map() // sessionID -> 最近一次分配时间
+    // 上游明确拒绝的请求参数：按 session/kind 记录，后续请求（含重试）先剥离。
+    const stripped = new Map() // `${sessionID}:${kind}` -> { params:Set, at }
+    const rememberStripped = (key, params) => {
+      const names = (params ?? []).filter((name) => typeof name === "string" && name)
+      if (!names.length) return
+      const rec = stripped.get(key) ?? { params: new Set(), at: Date.now() }
+      for (const name of names) rec.params.add(name)
+      rec.at = Date.now()
+      stripped.set(key, rec)
+    }
 
     const pendingKey = (sessionID, kind) => `${sessionID}:${kind ?? "primary"}`
     const eventRequestID = (event) => {
@@ -642,8 +733,24 @@ export default {
 
         const req = event.request
         const now = Date.now()
+        const key = pendingKey(event.sessionID, event.kind)
+        // 上游曾拒绝的参数在这里先剥离，重试请求才不会带着同一个坏参数。
+        const strip = stripped.get(key)
+        if (strip) {
+          const removed = []
+          for (const name of strip.params) {
+            if (Object.prototype.hasOwnProperty.call(body, name)) {
+              delete body[name]
+              removed.push(name)
+            }
+          }
+          if (removed.length) {
+            strip.at = now
+            log(`REQ_STRIP ${removed.join(",")}`)
+          }
+        }
         refreshCooldowns(now)
-        sweepMemory({ pending, sticky, assigned }, now)
+        sweepMemory({ pending, sticky, assigned, stripped }, now)
         const hasImage = messageHasImage(body.messages)
         const need = estimateTokens(body.messages)
         const models = await getFreeModels()
@@ -657,29 +764,29 @@ export default {
         }
 
         // 按强度就近映射：high 没有时向上找 xhigh/max，向下找 medium/low…
+        // 只重映射请求体里已经存在的 effort 字段。宿主可能用 "default" 变体发出
+        // 不带 effort 的请求；此时绝不能从目标变体注入 reasoningEffort，否则会被
+        // 不接受该参数的上游直接 400 拒绝。
         const target = models.find((x) => x.id === choice.id)
         const targetVariants = target?.variants ?? []
         const requestedVariant = event.model?.variant
-        if (requestedVariant && targetVariants.length) {
+        if (requestedVariant && targetVariants.length && body && typeof body === "object") {
           const ids = targetVariants.map((v) => v?.id ?? v)
           if (!ids.includes(requestedVariant)) {
-            const order = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
-            const want = order.indexOf(requestedVariant)
-            let chosen = null
-            if (want >= 0) {
-              for (let d = 1; d < order.length; d++) {
-                const up = order[want + d], down = order[want - d]
-                if (up && ids.includes(up)) { chosen = up; break }
-                if (down && ids.includes(down)) { chosen = down; break }
-              }
-            }
-            if (!chosen) chosen = ids[0]
-            if (chosen && body && typeof body === "object") {
+            const chosen = nearestVariant(ids, requestedVariant)
+            if (chosen) {
               const hit = targetVariants.find((v) => (v?.id ?? v) === chosen)
               const settings = hit?.settings && typeof hit.settings === "object" ? hit.settings : {}
-              for (const [k, v] of Object.entries(settings)) body[k] = v
-              if (!("reasoningEffort" in settings) && "reasoningEffort" in body) delete body.reasoningEffort
-              if (!("reasoning_effort" in settings) && "reasoning_effort" in body) delete body.reasoning_effort
+              const effortKeys = EFFORT_KEYS.filter((k) => Object.prototype.hasOwnProperty.call(body, k))
+              const effort = EFFORT_KEYS.map((k) => settings[k]).find((v) => typeof v === "string" && v)
+                ?? (EFFORT_ORDER.includes(chosen) ? chosen : null)
+              for (const [k, v] of Object.entries(settings)) {
+                if (EFFORT_KEYS.includes(k)) continue
+                // 上游已拒绝的参数不再从变体 settings 写回，否则会陷入剥离→写回→400 的循环。
+                if (strip?.params.has(k)) continue
+                body[k] = v
+              }
+              if (effort) for (const k of effortKeys) body[k] = effort
               log(`VARIANT remap ${requestedVariant} -> ${chosen} for ${choice.id}`)
             }
           }
@@ -696,7 +803,6 @@ export default {
         headers.delete("content-encoding") // 重写后的 body 是未压缩 JSON
         event.request = new Request(req.url, { method: req.method, headers, body: JSON.stringify(body), signal: req.signal })
 
-        const key = pendingKey(event.sessionID, event.kind)
         // 新请求开始时丢弃上一轮已成功、仅用于流内 retry 的窗口记录，避免它们
         // 越积越多导致后续失败无法归因。
         const list = (pending.get(key) ?? []).filter((r) => !r.done && !r.ok)
@@ -753,6 +859,7 @@ export default {
           } catch {}
         }
         const retryAfter = parseRetryAfter(res.headers.get("retry-after"))
+        const unsupportedParams = res.status === 400 ? parseUnsupportedParams(message) : []
         if (res.status === 429) {
           const freeLimit = /FreeUsageLimit/i.test(message)
           const until = freeLimit ? (retryAfter ?? nextUtcMidnight()) : (retryAfter ?? Date.now() + cfg.shortCooldownMs)
@@ -767,6 +874,18 @@ export default {
           const list = pending.get(key) ?? []
           list.push(rec)
           pending.set(key, list)
+        } else if (res.status === 400 && unsupportedParams.length) {
+          // 上游拒绝某个请求参数（例如 reasoningEffort）：模型本身可用，不冷却。
+          // 记录待剥离参数并保留归因记录，让下一次重试的请求钩子删掉它们。
+          rememberStripped(key, unsupportedParams)
+          rec.done = false
+          rec.ok = true
+          rec.unsupported = true
+          rec.stripParams = unsupportedParams
+          const list = pending.get(key) ?? []
+          if (!list.includes(rec)) list.push(rec)
+          pending.set(key, list)
+          log(`RESPONSE_UNSUPPORTED_PARAM ${unsupportedParams.join(",")} model=${rec.model}; will strip and retry (no cooldown)`)
         } else if (res.status === 400 && isContextOverflow(message)) {
           // Prompt too long: the model is fine. Leave it eligible and clear the
           // sticky choice so the host's compaction + retry can pick again.
@@ -792,6 +911,9 @@ export default {
         const key = pendingKey(event.sessionID, event.kind)
         const { rec, ambiguous } = findPending(event, key, { includeOk: true })
         if (!rec && ambiguous) pending.delete(key)
+        const unsupportedParams = status === 400 ? parseUnsupportedParams(e.message) : []
+        const unsupported = status === 400 && !!rec && (unsupportedParams.length > 0 || !!rec.unsupported)
+        if (unsupported) rememberStripped(key, unsupportedParams.length ? unsupportedParams : rec.stripParams ?? [])
         // 响应钩子可能已将可归因的模型标为不可用并冷却；retry 先于响应到达时，
         // 仅凭通用错误文本无法判定，这里再读取响应钩子已记录的不可用标记。
         const unavailable = status === 400 && !!rec && (classifyProviderError(e.message) === "model-unavailable" || rec?.unavailable)
@@ -808,23 +930,28 @@ export default {
             setCooldown(rec.model, Date.now() + cfg.unavailableCooldownMs, "model-unavailable", rec.at)
           }
           // 4xx 客户端错误不冷却模型：换模型也修不好坏请求，只会逐次污染整个池。
+          // unsupported-parameter 例外也不冷却：剥离参数后重试同一模型即可。
         }
         if (overflow) {
           log(`RETRY_CONTEXT_OVERFLOW model=${rec?.model ?? "?"}; no cooldown, host compaction handles it`)
         }
-        // 只有粘性仍指向失败模型时才清除；无可靠归因或多个在途请求时保守不动。
-        if (rec && sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
+        // 只有粘性仍指向失败模型时才清除；不支持的参数会在下一次请求里被剥离，
+        // 模型本身可用，因此保留粘性继续重试同一模型。
+        if (!unsupported && rec && sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
         // 429/5xx 可重试；408 给一次重试但同 attempt 不再无限重试（上游自身有上限）；
-        // 不可恢复 4xx（400/404/422/401/403）不盲目轮换。
+        // 不可恢复 4xx（400/404/422/401/403）不盲目轮换，但 unsupported-parameter
+        // 可以通过剥离参数做一次有界重试。
         const typeRetryable = /rate-limit|quota|internal|transport|timeout|overloaded|unavailable/i.test(e.type ?? "")
         const retryable = status === 429 || status >= 500 || (status < 400 && typeRetryable)
         const status408 = status === 408
-        log(`RETRY attempt=${event.attempt} model=${rec?.model ?? "?"} type=${e.type} status=${e.status ?? "-"}${status408 ? " (408 single retry)" : ""}${ambiguous ? " (ambiguous)" : ""}`)
+        const bounded = Number.isInteger(event.attempt) && event.attempt <= Math.max(1, catalog?.length ?? 0)
+        const unsupportedRetry = unsupported && (Number.isInteger(event.attempt) ? bounded : true)
+        log(`RETRY attempt=${event.attempt} model=${rec?.model ?? "?"} type=${e.type} status=${e.status ?? "-"}${status408 ? " (408 single retry)" : ""}${unsupported ? " (unsupported-param)" : ""}${ambiguous ? " (ambiguous)" : ""}`)
         if (status408) {
           // 408 只重试一次：给短冷却既避免无限重试，又不会把模型长期逐出池子。
           if (rec) setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, "request-timeout")
           event.decision = { retry: true, delay: cfg.retryDelayMs }
-        } else if (retryable || (unavailable && Number.isInteger(event.attempt) && event.attempt <= (catalog?.length ?? 0))) {
+        } else if (retryable || (unavailable && Number.isInteger(event.attempt) && event.attempt <= (catalog?.length ?? 0)) || unsupportedRetry) {
           event.decision = { retry: true, delay: cfg.retryDelayMs }
         }
       },
