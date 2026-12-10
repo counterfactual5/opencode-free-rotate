@@ -131,12 +131,12 @@ test("变体映射：default -> none 不再注入 reasoningEffort", async (t) =>
   await live.dispose?.()
 })
 
-test("变体映射：default 变体不重映射已有 effort，但仍拷贝非 effort settings", async (t) => {
+test("变体映射：default 变体不重映射已有 effort，也不拷贝 settings", async (t) => {
   const env = isolate(t, {
     config: { explore: 0, prefer: ["nemotron"] },
     models: [
       model("nemotron", {
-        variants: [{ id: "low", settings: { reasoningEffort: "low", temperature: 0.2 } }],
+        variants: [{ id: "low", settings: { reasoningEffort: "low", reasoningSummary: "auto", temperature: 0.2 } }],
       }),
     ],
   })
@@ -148,7 +148,8 @@ test("变体映射：default 变体不重映射已有 effort，但仍拷贝非 e
   })
   assert.equal(result.body.model, "nemotron")
   assert.equal(result.body.reasoningEffort, "medium", "default variant must leave existing effort untouched (Zen gateway rejects remapped effort with FreeUsageLimit)")
-  assert.equal(result.body.temperature, 0.2, "non-effort variant settings are still applied for default")
+  assert.equal(Object.hasOwn(result.body, "temperature"), false, "default variant must not copy any variant settings")
+  assert.equal(Object.hasOwn(result.body, "reasoningSummary"), false, "default variant must not inject reasoningSummary")
   await respond(live.hooks, { sessionID: "default-effort" })
   await live.dispose?.()
 })
@@ -250,19 +251,19 @@ test("400 unsupported parameter：来自变体 settings 的非 effort 参数剥�
   const live = await env.start()
   const body = { model: "free-rotate", messages: [{ role: "user", content: "hello" }] }
 
-  const first = await request(live.hooks, { sessionID: "variant-param", variant: "default", body })
+  const first = await request(live.hooks, { sessionID: "variant-param", variant: "high", body })
   assert.equal(first.body.model, "nemotron")
   assert.deepEqual(first.body.thinking, { type: "disabled" }, "variant settings are applied on the first request")
 
   await respond(live.hooks, { sessionID: "variant-param", status: 400, body: JSON.stringify({ error: { message } }) })
   await retry(live.hooks, { sessionID: "variant-param", message })
 
-  const retried = await request(live.hooks, { sessionID: "variant-param", variant: "default", body })
+  const retried = await request(live.hooks, { sessionID: "variant-param", variant: "high", body })
   assert.equal(retried.body.model, "nemotron")
   assert.equal(Object.hasOwn(retried.body, "thinking"), false, "a rejected parameter must not be re-added by the variant remap")
 
   await respond(live.hooks, { sessionID: "variant-param", status: 200 })
-  const later = await request(live.hooks, { sessionID: "variant-param", variant: "default", body })
+  const later = await request(live.hooks, { sessionID: "variant-param", variant: "high", body })
   assert.equal(Object.hasOwn(later.body, "thinking"), false, "the session keeps the rejected parameter stripped")
   await respond(live.hooks, { sessionID: "variant-param", status: 200 })
   await live.dispose?.()

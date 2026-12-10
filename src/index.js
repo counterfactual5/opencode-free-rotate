@@ -879,7 +879,13 @@ export default {
         const target = models.find((x) => x.id === choice.id)
         const targetVariants = target?.variants ?? []
         const requestedVariant = event.model?.variant
-        if (requestedVariant && targetVariants.length && body && typeof body === "object") {
+        // default 是虚拟别名的人造变体：宿主机已按别名构建好请求体，这里不能再把
+        // 目标真实变体的 settings 写进 body。实测两次事故（2026-12-10）：
+        //   - 改写已有 reasoningEffort → Zen 网关对每个免费模型回 FreeUsageLimit；
+        //   - 拷贝含 reasoningSummary 的 settings → openai-responses 协议直接拒绝
+        //     "reasoningSummary: cannot be represented"。
+        // 只对显式选择的非 default 变体做映射。
+        if (requestedVariant && requestedVariant !== "default" && targetVariants.length && body && typeof body === "object") {
           const ids = targetVariants.map((v) => v?.id ?? v)
           if (!ids.includes(requestedVariant)) {
             const chosen = nearestVariant(ids, requestedVariant)
@@ -895,11 +901,7 @@ export default {
                 if (strip?.params.has(k)) continue
                 body[k] = v
               }
-              // default 是虚拟别名的人造变体：绝不能把已有 effort 就近改写。
-              // 实测（2026-12-10）Zen 网关对改写后的 effort 一律回 FreeUsageLimit，
-              // 每个免费模型都失败；跳过 effort 改写后同请求立即成功。非 effort
-              // settings 仍照常拷贝（上游行为不变）。
-              if (effort && requestedVariant !== "default") for (const k of effortKeys) body[k] = effort
+              if (effort) for (const k of effortKeys) body[k] = effort
               log(`VARIANT remap ${requestedVariant} -> ${chosen} for ${choice.id}`)
             }
           }
