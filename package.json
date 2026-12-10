@@ -17,7 +17,7 @@
   ],
   "engines": { "node": ">=22" },
   "scripts": {
-    "test": "node --test test/install.test.mjs test/release-check.mjs test/router.test.mjs test/registration.test.mjs test/security-regression.test.mjs test/provider-error.test.mjs",
+    "test": "node --test test/install.test.mjs test/release-check.mjs test/router.test.mjs test/registration.test.mjs test/security-regression.test.mjs test/provider-error.test.mjs test/responses-continuation.test.mjs",
     "test:registration": "node --test test/registration.test.mjs"
   }
 }
