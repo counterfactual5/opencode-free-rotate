@@ -131,6 +131,28 @@ test("变体映射：default -> none 不再注入 reasoningEffort", async (t) =>
   await live.dispose?.()
 })
 
+test("变体映射：default 变体不重映射已有 effort，但仍拷贝非 effort settings", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["nemotron"] },
+    models: [
+      model("nemotron", {
+        variants: [{ id: "low", settings: { reasoningEffort: "low", temperature: 0.2 } }],
+      }),
+    ],
+  })
+  const live = await env.start()
+  const result = await request(live.hooks, {
+    sessionID: "default-effort",
+    variant: "default",
+    body: { model: "free-rotate", messages: [{ role: "user", content: "hi" }], reasoningEffort: "medium" },
+  })
+  assert.equal(result.body.model, "nemotron")
+  assert.equal(result.body.reasoningEffort, "medium", "default variant must leave existing effort untouched (Zen gateway rejects remapped effort with FreeUsageLimit)")
+  assert.equal(result.body.temperature, 0.2, "non-effort variant settings are still applied for default")
+  await respond(live.hooks, { sessionID: "default-effort" })
+  await live.dispose?.()
+})
+
 test("变体映射：已有的 camelCase effort 仍映射到最近支持级别", async (t) => {
   const env = isolate(t, {
     config: { explore: 0, prefer: ["nemotron"] },

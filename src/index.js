@@ -895,7 +895,11 @@ export default {
                 if (strip?.params.has(k)) continue
                 body[k] = v
               }
-              if (effort) for (const k of effortKeys) body[k] = effort
+              // default 是虚拟别名的人造变体：绝不能把已有 effort 就近改写。
+              // 实测（2026-12-10）Zen 网关对改写后的 effort 一律回 FreeUsageLimit，
+              // 每个免费模型都失败；跳过 effort 改写后同请求立即成功。非 effort
+              // settings 仍照常拷贝（上游行为不变）。
+              if (effort && requestedVariant !== "default") for (const k of effortKeys) body[k] = effort
               log(`VARIANT remap ${requestedVariant} -> ${chosen} for ${choice.id}`)
             }
           }
