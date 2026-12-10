@@ -4,6 +4,9 @@ import path from "path"
 
 // 极简免费轮换：免费池不再写死在配置里，运行时从 OpenCode 模型目录（ctx.model.list()）过滤。
 // 保留：视觉过滤、上下文过滤、会话粘性、失败冷却 + 换模型、gzip 请求体解压。
+// Responses 全量请求（input）同样计入视觉/上下文过滤；状态性请求
+// （previous_response_id/conversation）一律显式短路：插件无法确认原始连接，
+// 历史不可重建，绝不删 ID 发 delta，也绝不转发给未经确认的上游。
 // 可选配置：项目 .opencode/free-rotate.json 或 ~/.config/opencode/free-rotate.json，
 // 只读 autoModelID / shortCooldownMs / freeLimitCooldownMs / retryDelayMs /
 // contextReserve / catalogTtlMs / explore / prefer / exclude / unavailableCooldownMs；
@@ -207,6 +210,92 @@ const messageHasImage = (messages) => {
     }
   }
   return false
+}
+
+// Responses 请求（OpenAIResponses.fromRequest）：{input[], previous_response_id?}，
+// 不是 Chat 的 {messages[]}。input 项可为 message（content[]）、裸 content part、
+// function_call / function_call_output / reasoning 等；统一展开 part 后复用同一套
+// partNeedsVision / estimateTokens，避免两套口径漂移。
+const responseParts = (input) => {
+  const parts = []
+  if (typeof input === "string") {
+    parts.push({ type: "input_text", text: input })
+    return parts
+  }
+  if (!Array.isArray(input)) return parts
+  for (const item of input) {
+    if (typeof item === "string") {
+      parts.push({ type: "input_text", text: item })
+      continue
+    }
+    if (!item || typeof item !== "object") continue
+    if (Array.isArray(item.content)) {
+      for (const p of item.content) parts.push(typeof p === "string" ? { type: "input_text", text: p } : p)
+    } else if (typeof item.content === "string") {
+      parts.push({ type: "input_text", text: item.content })
+    } else if (Array.isArray(item.output)) {
+      for (const p of item.output) parts.push(typeof p === "string" ? { type: "output_text", text: p } : p)
+    } else if (typeof item.output === "string") {
+      parts.push({ type: "output_text", text: item.output })
+    } else if (typeof item.arguments === "string") {
+      // function_call 的 arguments 是 JSON 字符串参数，也要计入上下文。
+      parts.push({ type: "tool_call", text: item.arguments })
+    } else if (typeof item.text === "string" || item.type) {
+      // 裸 content part（{type:"input_text"|"input_image", ...}）或 reasoning 项。
+      parts.push(item)
+    }
+    if (typeof item.summary === "string") parts.push({ type: "reasoning", text: item.summary })
+  }
+  return parts
+}
+
+export function estimateResponsesTokens(input) {
+  let text = ""
+  let attachmentTokens = 0
+  for (const p of responseParts(input)) {
+    if (typeof p === "string") text += p
+    else if (p && typeof p === "object") {
+      if (typeof p.text === "string") text += p.text
+      if (partNeedsVision(p)) attachmentTokens += IMAGE_TOKEN_ESTIMATE
+    }
+  }
+  return countTokens(text) + attachmentTokens
+}
+
+const responsesHasImage = (input) => responseParts(input).some((p) => p && typeof p === "object" && partNeedsVision(p))
+
+// 状态性 Responses 请求（previous_response_id / conversation）一律显式短路：
+// 插件无法确认该状态串由哪条原始连接、哪个模型签发，历史也无法从 delta 重建。
+// 因此不做任何签发绑定（不读响应体、不记 issued），直接合成 400 短路。
+// 合成响应带标记头，http.response 入口先行排除，避免它流经归因链污染
+// 同 session/kind 的在途 pending（误冷却）。不能改用 throw：宿主 trigger 无 catch。
+const BLOCKED_HEADER = "x-free-rotate-blocked"
+const BLOCKED_CODE = "free_rotate_continuation_blocked"
+const isSyntheticBlocked = (res) => {
+  try {
+    return !!res?.headers?.get?.(BLOCKED_HEADER)
+  } catch {
+    return false
+  }
+}
+const blockedResponse = () =>
+  new Response(
+    JSON.stringify({
+      error: {
+        message:
+          "free-rotate: stateful Responses requests (previous_response_id/conversation) are not forwarded: the issuing connection cannot be verified and history cannot be reconstructed from the delta.",
+        type: "invalid_request_error",
+        code: BLOCKED_CODE,
+      },
+    }),
+    { status: 400, headers: { "content-type": "application/json", [BLOCKED_HEADER]: "responses-continuation" } },
+  )
+
+// 状态性游标：previous_response_id（非空字符串）或 conversation（非空）。
+const statefulCursor = (body) => {
+  if (typeof body?.previous_response_id === "string" && body.previous_response_id) return "previous_response_id"
+  if (body?.conversation !== undefined && body?.conversation !== null && body?.conversation !== "") return "conversation"
+  return null
 }
 
 const nextUtcMidnight = (t = Date.now()) => {
@@ -595,7 +684,7 @@ export default {
       }
       for (const [model, rec] of cooldown) if (!(rec?.until > now)) cooldown.delete(model)
     }
-    const sticky = new Map() // sessionID -> { model, at }
+    const sticky = new Map() // sessionID -> { model, at }（仅路由粘性）
     const pending = new Map() // `${sessionID}:${kind}` -> [{ model, reqId, done, ok, at }]
     // 已分配过模型的会话：重试时不探索，确定性选下一个最优
     const assigned = new Map() // sessionID -> 最近一次分配时间
@@ -751,8 +840,26 @@ export default {
         }
         refreshCooldowns(now)
         sweepMemory({ pending, sticky, assigned, stripped }, now)
-        const hasImage = messageHasImage(body.messages)
-        const need = estimateTokens(body.messages)
+        const isResponses = Array.isArray(body.input) || typeof body.input === "string" || typeof body.previous_response_id === "string"
+        const payloadItems = isResponses ? body.input : body.messages
+        const hasImage = isResponses ? responsesHasImage(payloadItems) : messageHasImage(payloadItems)
+        const need = isResponses ? estimateResponsesTokens(payloadItems) : estimateTokens(payloadItems)
+        // 状态性请求（previous_response_id/conversation）一律显式短路，且必须在
+        // 任何选模型之前判定：不调用 pick（无二次选择竞态）、不查粘性、不读响应体
+        // 建绑定。插件无法确认该状态串由哪条原始连接签发，历史也无法从 delta
+        // 重建；转发给未确认上游或删 ID 发 delta 都不安全。合成 400 经
+        // event.response 短路（宿主 prepare 的 http 包装见 TT.response 非空即
+        // 跳过真实请求并走 http.response 链）；http.response 入口先行排除标记。
+        const cursor = statefulCursor(body)
+        if (cursor) {
+          log(`RESP_STATEFUL_BLOCKED kind=${event.kind} cursor=${cursor} img=${hasImage} need=${need}`)
+          try {
+            event.response = blockedResponse()
+          } catch (e) {
+            log(`RESP_CONTINUATION_FAIL ${e?.message ?? e}`)
+          }
+          return
+        }
         const models = await getFreeModels()
         const choice = pick(models, event.sessionID, hasImage, need)
         if (!choice) {
@@ -796,7 +903,10 @@ export default {
         for (const k of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) {
           if (choice.output && typeof body[k] === "number" && body[k] > choice.output) body[k] = choice.output
         }
-        if (body.stream && !body.stream_options) body.stream_options = { include_usage: true }
+        // stream_options.include_usage 是 Chat Completions 专属字段：
+        // Responses 请求没有该语义（宿主 Responses builder 从不发），注入会变成
+        // 未知字段。只给 Chat 形状补；Responses 保持原样。
+        if (!isResponses && body.stream && !body.stream_options) body.stream_options = { include_usage: true }
 
         const headers = new Headers(req.headers)
         headers.delete("content-length")
@@ -823,6 +933,12 @@ export default {
     await ctx.session.hook(
       "http.response",
       async (event) => {
+        // 第一行排除合成短路响应：它不是上游结果，不得冷却/归因任何在途请求，
+        // 尤其同 session 并发时会被 findPending 误匹配到别的 pending。
+        if (isSyntheticBlocked(event.response)) {
+          log(`RESPONSE_SYNTHETIC_IGNORED kind=${event.kind}; blocked continuation not attributed`)
+          return
+        }
         const key = pendingKey(event.sessionID, event.kind)
         const { rec, ambiguous } = findPending(event, key)
         if (!rec) {
@@ -845,6 +961,7 @@ export default {
           }
           rec.ok = true
           rec.at = Date.now()
+          // 不读响应体：流式响应在此不得被 clone().text() 阻塞或无界缓冲。
           // 保留一小段成功窗口：流内错误仍会走 retry hook 记录冷却；随后由 sweep 释放。
           return
         }
