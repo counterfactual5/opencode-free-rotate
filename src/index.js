@@ -26,15 +26,17 @@ const DEFAULTS = {
 }
 
 // 只有有证据支持的错误文本才被当作模型级故障：不从泛化状态码或
-// 未文档化错误码推断；只对明确的 "Model is unavailable" 消息生效。
+// 未文档化错误码推断；只对明确的 "Model is unavailable" 以及实测到的
+// "Model <id> has been deprecated. Use <id> instead."（410）消息生效。
 export function classifyProviderError(value) {
   if (typeof value === "string") {
     try {
       return classifyProviderError(JSON.parse(value))
     } catch {}
-    return /^(?:Upstream request failed:\s*)?Model is unavailable[.!]?$/i.test(value.trim())
-      ? "model-unavailable"
-      : "unknown"
+    const text = value.trim()
+    const unavailable = /^(?:Upstream request failed:\s*)?Model is unavailable[.!]?$/i.test(text)
+    const deprecated = /^(?:Upstream request failed:\s*)?Model\s+.+?\s+has been deprecated(?:\.\s*Use\s+.+?\s+instead)?\.?$/i.test(text)
+    return unavailable || deprecated ? "model-unavailable" : "unknown"
   }
   if (!value || typeof value !== "object") return "unknown"
   for (const message of [value.error?.message, value.message]) {
@@ -970,7 +972,7 @@ export default {
         rec.done = true
         removePending(key, rec)
         let message = ""
-        if (res.status === 429 || res.status === 400) {
+        if (res.status === 429 || res.status === 400 || res.status === 410) {
           try {
             message = await res.clone().text()
           } catch {}
@@ -981,9 +983,9 @@ export default {
           const freeLimit = /FreeUsageLimit/i.test(message)
           const until = freeLimit ? (retryAfter ?? nextUtcMidnight()) : (retryAfter ?? Date.now() + cfg.shortCooldownMs)
           setCooldown(rec.model, until, freeLimit ? "FreeUsageLimit" : "http-429")
-        } else if (res.status === 400 && classifyProviderError(message) === "model-unavailable") {
-          // 上游明确该模型不可用：隔离一段时间，并保留归因给 retry，以便有限重试
-          // 到下一个免费模型；普通 400 不冷却也不重试。
+        } else if ((res.status === 400 || res.status === 410) && classifyProviderError(message) === "model-unavailable") {
+          // 上游明确该模型不可用/已下线（400 unavailable、410 deprecated）：隔离一段时间，
+          // 并保留归因给 retry，以便有限重试到下一个免费模型；普通 400 不冷却也不重试。
           setCooldown(rec.model, Date.now() + cfg.unavailableCooldownMs, "model-unavailable", rec.at)
           rec.done = false
           rec.ok = true
@@ -1033,7 +1035,7 @@ export default {
         if (unsupported) rememberStripped(key, unsupportedParams.length ? unsupportedParams : rec.stripParams ?? [])
         // 响应钩子可能已将可归因的模型标为不可用并冷却；retry 先于响应到达时，
         // 仅凭通用错误文本无法判定，这里再读取响应钩子已记录的不可用标记。
-        const unavailable = status === 400 && !!rec && (classifyProviderError(e.message) === "model-unavailable" || rec?.unavailable)
+        const unavailable = (status === 400 || status === 410) && !!rec && (classifyProviderError(e.message) === "model-unavailable" || rec?.unavailable)
         const overflow = status === 400 && !!rec && isContextOverflow(e.message)
         if (rec && !rec.done) {
           rec.done = true

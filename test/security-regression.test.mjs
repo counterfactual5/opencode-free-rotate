@@ -388,11 +388,36 @@ test("响应 400 Model is unavailable：冷却该模型并切换到下一个免�
   await live.dispose?.()
 })
 
+test("响应 410 Model deprecated：冷却该模型并切换到下一个免费模型", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["alpha-free", "beta-free"], unavailableCooldownMs: 5_000 },
+    models: [model("alpha-free"), model("beta-free")],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "deprecated-1" })
+  assert.equal(first.body.model, "alpha-free")
+  await respond(live.hooks, {
+    sessionID: "deprecated-1",
+    status: 410,
+    body: JSON.stringify({ error: { message: "Model alpha-free has been deprecated. Use beta-free instead." } }),
+  })
+  const cooled = readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json"))
+  assert.equal(cooled.has("alpha-free"), true, "deprecated model must be cooled")
+  assert.equal(cooled.get("alpha-free").reason, "model-unavailable")
+
+  const second = await request(live.hooks, { sessionID: "deprecated-2" })
+  assert.equal(second.body.model, "beta-free", "must rotate to the next free model")
+  await respond(live.hooks, { sessionID: "deprecated-2" })
+  await live.dispose?.()
+})
+
 test("分类器：只对精确的不可用消息生效", () => {
   assert.equal(classifyProviderError("Model is unavailable."), "model-unavailable")
   assert.equal(classifyProviderError("Upstream request failed: Model is unavailable."), "model-unavailable")
   assert.equal(classifyProviderError(JSON.stringify({ error: { message: "Model is unavailable." } })), "model-unavailable")
   assert.equal(classifyProviderError({ error: { message: "Model is unavailable." } }), "model-unavailable")
+  assert.equal(classifyProviderError("Model tinsel-alpha-free has been deprecated. Use muse-ember-1.1-free instead."), "model-unavailable")
+  assert.equal(classifyProviderError(JSON.stringify({ error: { message: "Model alpha-free has been deprecated. Use beta-free instead." } })), "model-unavailable")
   assert.equal(classifyProviderError("Bad Request"), "unknown")
   assert.equal(classifyProviderError("Model is unavailable due to bad input"), "unknown")
   assert.equal(classifyProviderError({ code: "model_unavailable" }), "unknown")
