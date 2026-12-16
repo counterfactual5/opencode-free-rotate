@@ -273,6 +273,12 @@ const responsesHasImage = (input) => responseParts(input).some((p) => p && typeo
 // 同 session/kind 的在途 pending（误冷却）。不能改用 throw：宿主 trigger 无 catch。
 const BLOCKED_HEADER = "x-free-rotate-blocked"
 const BLOCKED_CODE = "free_rotate_continuation_blocked"
+// 插件合成的失败消息统一带此前缀；retry hook 据此识别并否决重试（见下）。
+const SYNTHETIC_PREFIX = "free-rotate: "
+const isSyntheticFailure = (error) => {
+  const text = typeof error === "string" ? error : (error?.message ?? error?.body)
+  return typeof text === "string" && text.startsWith(SYNTHETIC_PREFIX)
+}
 const isSyntheticBlocked = (res) => {
   try {
     return !!res?.headers?.get?.(BLOCKED_HEADER)
@@ -285,12 +291,108 @@ const blockedResponse = () =>
     JSON.stringify({
       error: {
         message:
-          "free-rotate: stateful Responses requests (previous_response_id/conversation) are not forwarded: the issuing connection cannot be verified and history cannot be reconstructed from the delta.",
+          SYNTHETIC_PREFIX + "stateful Responses requests (previous_response_id/conversation) are not forwarded: the issuing connection cannot be verified and history cannot be reconstructed from the delta.",
         type: "invalid_request_error",
         code: BLOCKED_CODE,
       },
     }),
     { status: 400, headers: { "content-type": "application/json", [BLOCKED_HEADER]: "responses-continuation" } },
+  )
+
+// 没有可用免费模型时的明确失败。此前这里保持虚拟模型名不动，请求照样发往上游，
+// 上游只会回 "Model is unavailable"——容易被误读成"模型下线"，而真实原因是
+// 免费池全部在冷却（或没有能服务该请求的模型）。现在由插件直接合成 400 短路，
+// 带上原因分类与最早可重试时间；同样打标记头，http.response 入口会跳过归因。
+const NO_MODEL_CODE = "free_rotate_no_free_model"
+const reasonClass = (reason) => {
+  const r = String(reason ?? "")
+  if (/unavailable/i.test(r)) return "unavailable"
+  if (/FreeUsageLimit|rate-limit|429/i.test(r)) return "rate-limited"
+  if (/timeout|408/i.test(r)) return "timed out"
+  if (/^(http-5|retry-)/i.test(r) || /internal|overloaded/i.test(r)) return "server-error"
+  return "other"
+}
+// 措辞注意：宿主按消息文本给错误分类，含 "rate limit" 字样的 400 会被归成
+// provider.rate-limit 并默认退避重试（实测白等一分多钟）。这里刻意不写该词，
+// 让默认分类就是不可重试；retry hook 另有一道显式否决。
+const REASON_LABEL = {
+  "rate-limited": "at usage limit",
+  unavailable: "unavailable",
+  "server-error": "server errors",
+  "timed out": "timed out",
+  other: "cooling down",
+}
+
+// 把时间戳格式化为带时差的本地时间；offsetMinutes 可注入以便测试。
+export function formatLocal(ms, offsetMinutes = -new Date().getTimezoneOffset()) {
+  const d = new Date(ms + offsetMinutes * 60_000)
+  const pad = (n) => String(n).padStart(2, "0")
+  const sign = offsetMinutes >= 0 ? "+" : "-"
+  const abs = Math.abs(offsetMinutes)
+  const tz = `GMT${sign}${Math.floor(abs / 60)}${abs % 60 ? `:${pad(abs % 60)}` : ""}`
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} ${tz}`
+}
+
+// 只统计当前目录内的模型：已下架模型的陈旧冷却不应影响"最早可重试时间"。
+export function summarizePool(models, cooldown, now = Date.now()) {
+  const cooling = []
+  for (const m of models ?? []) {
+    const rec = cooldown?.get?.(m.id)
+    if (rec?.until > now) cooling.push({ id: m.id, until: rec.until, reason: reasonClass(rec.reason) })
+  }
+  const counts = {}
+  for (const c of cooling) counts[c.reason] = (counts[c.reason] ?? 0) + 1
+  return {
+    total: models?.length ?? 0,
+    cooling,
+    counts,
+    earliest: cooling.length ? Math.min(...cooling.map((c) => c.until)) : null,
+  }
+}
+
+const describeCounts = (counts) =>
+  Object.entries(counts)
+    .filter(([, n]) => n > 0)
+    .map(([reason, n]) => `${n} ${REASON_LABEL[reason] ?? reason}`)
+    .join(", ")
+
+export function noFreeModelMessage(summary, { kind, now = Date.now() } = {}) {
+  const request = kind ? `${kind} request` : "request"
+  const retry =
+    summary.earliest !== null
+      ? ` Earliest retry: ${formatLocal(summary.earliest)} (in ${Math.max(1, Math.ceil((summary.earliest - now) / 60_000))} min).`
+      : ""
+  const tail =
+    kind === "compaction"
+      ? " Session compaction could not run: retry after the cooldown, or temporarily switch this session to another model and run /compact."
+      : " Retry after the cooldown, or switch this session to another model."
+  const { total, cooling, earliest, counts } = summary
+  let head
+  if (total === 0) {
+    head = `${SYNTHETIC_PREFIX}the free model catalog is empty or unavailable right now, so this ${request} was not sent.`
+  } else if (cooling.length === total) {
+    head = `${SYNTHETIC_PREFIX}all ${total} free models are temporarily unavailable for this ${request} (${describeCounts(counts)}).`
+  } else if (cooling.length === 0) {
+    head = `${SYNTHETIC_PREFIX}none of the ${total} free models can serve this ${request} (required context window or image support not met).`
+  } else {
+    const other = total - cooling.length
+    head = `${SYNTHETIC_PREFIX}no eligible free model for this ${request}: ${cooling.length} of ${total} are cooling down (${describeCounts(counts)}); the other ${other} cannot serve it (context window or image support).`
+  }
+  const hint = cooling.length === 0 ? " Reduce the request size, or switch this session to another model." : tail
+  return `${head}${retry}${hint} free-rotate never falls back to a paid model.`
+}
+
+const noFreeModelResponse = (message, earliest) =>
+  new Response(
+    JSON.stringify({
+      error: {
+        message,
+        type: "invalid_request_error",
+        code: NO_MODEL_CODE,
+        ...(earliest !== null && earliest !== undefined ? { retry_at: new Date(earliest).toISOString() } : {}),
+      },
+    }),
+    { status: 400, headers: { "content-type": "application/json", [BLOCKED_HEADER]: "no-free-model" } },
   )
 
 // 状态性游标：previous_response_id（非空字符串）或 conversation（非空）。
@@ -865,7 +967,19 @@ export default {
         const models = await getFreeModels()
         const choice = pick(models, event.sessionID, hasImage, need)
         if (!choice) {
-          log(`NO_MODEL kind=${event.kind} img=${hasImage} need=${need} free=${models.length}; leaving virtual model untouched`)
+          // 失败关闭，但不再静默：原请求体不改写（虚拟模型名不会落到任何真实模型），
+          // 由插件合成一条明确的错误直接短路。详见 noFreeModelMessage。
+          const poolNow = Date.now()
+          const summary = summarizePool(models, cooldown, poolNow)
+          const message = noFreeModelMessage(summary, { kind: event.kind, now: poolNow })
+          log(
+            `NO_MODEL kind=${event.kind} img=${hasImage} need=${need} free=${summary.total} cooling=${summary.cooling.length} counts=${JSON.stringify(summary.counts)} earliest=${summary.earliest ?? "-"}; failing with explicit error`,
+          )
+          try {
+            event.response = noFreeModelResponse(message, summary.earliest)
+          } catch (e) {
+            log(`NO_MODEL_FAIL ${e?.message ?? e}`)
+          }
           return
         }
         if (choice.overflow) {
@@ -944,7 +1058,7 @@ export default {
         // 第一行排除合成短路响应：它不是上游结果，不得冷却/归因任何在途请求，
         // 尤其同 session 并发时会被 findPending 误匹配到别的 pending。
         if (isSyntheticBlocked(event.response)) {
-          log(`RESPONSE_SYNTHETIC_IGNORED kind=${event.kind}; blocked continuation not attributed`)
+          log(`RESPONSE_SYNTHETIC_IGNORED kind=${event.kind}; synthetic response not attributed`)
           return
         }
         const key = pendingKey(event.sessionID, event.kind)
@@ -1033,6 +1147,14 @@ export default {
         if (event.model.providerID !== "opencode" || event.model.id !== cfg.autoModelID) return
         const e = event.error
         const status = e.status ?? 0
+        // 插件自己合成的失败（无可用免费模型 / 续写门）不可重试。宿主会按消息
+        // 文本把它归类（实测归成 provider.rate-limit）并退避重试约十次，白等
+        // 一分多钟，而免费池的状态不会因此改变。这里显式否决，立即以明确信息失败。
+        if (status === 400 && isSyntheticFailure(e)) {
+          log(`RETRY attempt=${event.attempt} model=- type=${e.type} status=400 (synthetic failure); not retrying`)
+          event.decision = { retry: false }
+          return
+        }
         const key = pendingKey(event.sessionID, event.kind)
         const { rec, ambiguous } = findPending(event, key, { includeOk: true })
         if (!rec && ambiguous) pending.delete(key)

@@ -17,6 +17,12 @@ for the Git release and local-directory options.
   input; unknown attachment types are treated conservatively.
 - Session stickiness, 429 `Retry-After` cooldowns persisted across restarts,
   non-recoverable 4xx neither retried nor cooled, all-cooling fails closed.
+- Explicit failure when nothing can serve a request (empty pool, every model
+  cooling down, or none meets the context/image requirements): nothing is sent
+  upstream. The plugin fails immediately with a `free_rotate_no_free_model`
+  error that says how many models are rate-limited or unavailable and the
+  earliest retry time, including for session compaction. It is not retried
+  against a cold pool and never falls back to a paid model.
 - A 400 explicitly saying `Model is unavailable` cools the attributable free
   model for 30 minutes by default and permits a bounded retry; other 400s are
   neither retried nor cooled unless listed below. Ambiguous concurrent failures
@@ -24,7 +30,9 @@ for the Git release and local-directory options.
 - Variant remap: when the requested variant is not offered by the selected
   model, the nearest supported level is used. Only reasoning-effort fields
   already present in the request are remapped; the plugin never adds
-  `reasoningEffort` to a request that did not carry one. A 400 that names an
+  `reasoningEffort` to a request that did not carry one. The alias's synthetic
+  `default` variant is never remapped and no variant settings are injected for
+  it. A 400 that names an
   unsupported parameter removes that parameter for the session and permits a
   bounded retry without cooling the model.
 - Retry hooks cannot bypass OpenCode's [built-in maximum attempt count](https://opencode.ai/docs/build/plugins/server/#retry-policy).
@@ -102,7 +110,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.3.5'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.3.6'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 

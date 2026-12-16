@@ -667,10 +667,15 @@ test("S6 无候选：状态性请求在无可用模型时仍短路，不泄漏�
   assert.ok(conv.event.response instanceof Response)
   assert.equal(conv.event.response.status, 400)
 
-  // 全量请求在无候选时仍走既有失败关闭（保持虚拟模型），不被状态性门误伤。
+  // 全量请求在无候选时不被状态性门误伤：仍保持虚拟模型（不改写），失败来自
+  // 通用的"无可用免费模型"明确错误，而不是续写门。
   const full = await request(live.hooks, { sessionID, body: { model: "free-rotate", input: respInput("fresh") } })
   assert.equal(full.body.model, "free-rotate", "full request with no candidate must fail closed as before")
-  assert.equal(full.event.response, undefined, "full request must not be stateful-blocked")
+  assert.equal(
+    full.event.response?.headers?.get?.("x-free-rotate-blocked"),
+    "no-free-model",
+    "full request must not be stateful-blocked; its failure is the generic no-free-model error",
+  )
   await live.dispose?.()
 })
 
