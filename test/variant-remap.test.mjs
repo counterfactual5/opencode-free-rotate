@@ -242,29 +242,116 @@ test("400 unsupported parameter：剥离参数、有界重试、重试成功且�
   await live.dispose?.()
 })
 
-test("400 unsupported parameter：来自变体 settings 的非 effort 参数剥离后不再被映射写回", async (t) => {
-  const message = "Validation: Unsupported parameter(s): `thinking`"
+test("变体映射：任何变体都不拷贝非 effort 的 settings", async (t) => {
   const env = isolate(t, {
-    config: { explore: 0, prefer: ["nemotron"], retryDelayMs: 7 },
-    models: [model("nemotron", { variants: [{ id: "none", settings: { thinking: { type: "disabled" } } }] })],
+    config: { explore: 0, prefer: ["nemotron"] },
+    models: [
+      model("nemotron", {
+        variants: [{ id: "low", settings: { reasoningEffort: "low", thinking: { type: "disabled" }, reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } }],
+      }),
+    ],
   })
   const live = await env.start()
-  const body = { model: "free-rotate", messages: [{ role: "user", content: "hello" }] }
+  const body = { model: "free-rotate", messages: [{ role: "user", content: "hello" }], reasoningEffort: "max" }
 
-  const first = await request(live.hooks, { sessionID: "variant-param", variant: "high", body })
-  assert.equal(first.body.model, "nemotron")
-  assert.deepEqual(first.body.thinking, { type: "disabled" }, "variant settings are applied on the first request")
+  // max 不在目标档位里 → 就高找不到 → 退到 low，只改 effort。
+  const result = await request(live.hooks, { sessionID: "no-copy", variant: "max", body })
+  assert.equal(result.body.model, "nemotron")
+  assert.equal(result.body.reasoningEffort, "low", "existing effort is remapped to the target variant's value")
+  for (const key of ["thinking", "reasoningSummary", "include"]) {
+    assert.equal(Object.hasOwn(result.body, key), false, `${key} is a provider option, not a wire field; it must never be copied`)
+  }
+  await respond(live.hooks, { sessionID: "no-copy" })
+  await live.dispose?.()
+})
 
-  await respond(live.hooks, { sessionID: "variant-param", status: 400, body: JSON.stringify({ error: { message } }) })
-  await retry(live.hooks, { sessionID: "variant-param", message })
+// 当前免费池的真实档位形状。
+const POOL = {
+  deepseek: ["low", "high", "max"],
+  muse: ["minimal", "low", "medium", "high", "xhigh", "max"],
+  subq: ["low", "high", "max"],
+  hy4: ["none", "high"],
+  nemotron: ["none", "minimal", "low", "medium", "high", "xhigh"],
+}
+const withVariants = (ids) => ids.map((id) => ({ id, settings: { reasoningEffort: id } }))
 
-  const retried = await request(live.hooks, { sessionID: "variant-param", variant: "high", body })
-  assert.equal(retried.body.model, "nemotron")
-  assert.equal(Object.hasOwn(retried.body, "thinking"), false, "a rejected parameter must not be re-added by the variant remap")
+test("三档映射表：none 取最轻档，medium / max 就高", async (t) => {
+  // [目标, 选中档位, 期望实际发送的 effort, 是否应产生映射日志]
+  const cases = [
+    ["deepseek", "none", "low", true],
+    ["muse", "none", "minimal", true],
+    ["subq", "none", "low", true],
+    ["hy4", "none", "none", false],
+    ["nemotron", "none", "none", false],
+    ["deepseek", "medium", "high", true],
+    ["muse", "medium", "medium", false],
+    ["subq", "medium", "high", true],
+    ["hy4", "medium", "high", true],
+    ["nemotron", "medium", "medium", false],
+    ["deepseek", "max", "max", false],
+    ["muse", "max", "max", false],
+    ["subq", "max", "max", false],
+    ["hy4", "max", "high", true],
+    ["nemotron", "max", "xhigh", true],
+  ]
+  let index = 0
+  for (const [target, requested, expected, remapped] of cases) {
+    const env = isolate(t, {
+      config: { explore: 0, prefer: [target] },
+      models: [model(target, { variants: withVariants(POOL[target]) })],
+    })
+    const live = await env.start()
+    const sessionID = `tier-${index++}`
+    const logFile = path.join(env.stateDir, "free-rotate.log")
+    const before = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : ""
+    const result = await request(live.hooks, {
+      sessionID,
+      variant: requested,
+      body: { model: "free-rotate", messages: [{ role: "user", content: "hi" }], reasoningEffort: requested },
+    })
+    assert.equal(result.body.model, target)
+    assert.equal(result.body.reasoningEffort, expected, `${target} ← ${requested}`)
+    assert.equal(Object.hasOwn(result.body, "reasoning_effort"), false, "must not add the other effort spelling")
+    const after = fs.readFileSync(logFile, "utf8")
+    const hasRemapLog = after.slice(before.length).includes("VARIANT remap")
+    assert.equal(hasRemapLog, remapped, `${target} ← ${requested}: remap log presence`)
+    await respond(live.hooks, { sessionID })
+    await live.dispose?.()
+  }
+})
 
-  await respond(live.hooks, { sessionID: "variant-param", status: 200 })
-  const later = await request(live.hooks, { sessionID: "variant-param", variant: "high", body })
-  assert.equal(Object.hasOwn(later.body, "thinking"), false, "the session keeps the rejected parameter stripped")
-  await respond(live.hooks, { sessionID: "variant-param", status: 200 })
+test("变体映射：Responses 形状改写 reasoning.effort，且不新增字段", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["nemotron"] },
+    models: [model("nemotron", { variants: withVariants(POOL.nemotron) })],
+  })
+  const live = await env.start()
+  const responsesBody = {
+    model: "free-rotate",
+    input: [{ role: "user", content: "hi" }],
+    reasoning: { effort: "max" },
+    stream: true,
+  }
+  const result = await request(live.hooks, { sessionID: "responses", variant: "max", body: responsesBody })
+  assert.equal(result.body.model, "nemotron")
+  assert.deepEqual(result.body.reasoning, { effort: "xhigh" }, "Responses effort slot is remapped to the model's top tier")
+  assert.equal(Object.hasOwn(result.body, "reasoningEffort"), false, "must not add a Chat Completions effort field")
+  assert.equal(Object.hasOwn(result.body, "stream_options"), false, "Responses body must stay free of Chat-only fields")
+  await respond(live.hooks, { sessionID: "responses" })
+  await live.dispose?.()
+})
+
+test("变体映射：请求体没有 effort 槽位时不注入", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["deepseek"] },
+    models: [model("deepseek", { variants: withVariants(POOL.deepseek) })],
+  })
+  const live = await env.start()
+  const result = await request(live.hooks, { sessionID: "no-slot", variant: "none", body: { model: "free-rotate", messages: [{ role: "user", content: "hi" }] } })
+  assert.equal(result.body.model, "deepseek")
+  assert.equal(Object.hasOwn(result.body, "reasoningEffort"), false, "no effort in the request means nothing to remap")
+  assert.equal(Object.hasOwn(result.body, "reasoning_effort"), false)
+  assert.equal(Object.hasOwn(result.body, "reasoning"), false)
+  await respond(live.hooks, { sessionID: "no-slot" })
   await live.dispose?.()
 })

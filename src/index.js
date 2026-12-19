@@ -117,6 +117,9 @@ export function parseUnsupportedParams(value) {
 }
 
 // 变体 id 不匹配时按强度就近查找：优先更强的级别，再退到更弱的级别。
+// 对 none 而言，向上找到的第一个档位就是目标模型的最轻档（deepseek → low，
+// muse-ember → minimal）；只有自身提供 none 的模型（hy4、nemotron-super-vl）
+// 才会真正关掉思考。这是模型能力的边界，不是映射规则能改变的。
 const nearestVariant = (ids, requested) => {
   const want = EFFORT_ORDER.indexOf(requested)
   if (want >= 0) {
@@ -128,6 +131,32 @@ const nearestVariant = (ids, requested) => {
     }
   }
   return ids[0] ?? null
+}
+
+// 目标变体应写入的 effort 值：优先取变体 settings 里声明的值，否则用变体 id 本身。
+const variantEffort = (settings, chosen) =>
+  EFFORT_KEYS.map((k) => settings[k]).find((v) => typeof v === "string" && v)
+  ?? (EFFORT_ORDER.includes(chosen) ? chosen : null)
+
+// 只改写请求体里已经存在的 effort 槽位，绝不新增：
+// - Chat Completions：reasoningEffort / reasoning_effort
+// - Responses：reasoning.effort
+// 其余变体 settings（reasoningSummary、include 等）一律不拷贝：它们是 provider 选项名，
+// 不是线上字段，拷进请求体会被上游或协议直接拒绝。
+const remapEffort = (body, value) => {
+  let touched = false
+  for (const k of EFFORT_KEYS) {
+    if (typeof body[k] === "string") {
+      body[k] = value
+      touched = true
+    }
+  }
+  const reasoning = body.reasoning
+  if (reasoning && typeof reasoning === "object" && !Array.isArray(reasoning) && typeof reasoning.effort === "string") {
+    reasoning.effort = value
+    touched = true
+  }
+  return touched
 }
 
 // 粗略 token 估算：中日韩字符约 1.5 字符/token，其余约 4 字符/token。
@@ -695,13 +724,11 @@ export default {
             model.name = "Free Rotate"
             model.type = "chat"
             model.capabilities = { tools: true, input: ["text", "image"], output: ["text"] }
+            // 虚拟别名只提供三档：none（尽量不思考）、medium、max。
+            // 注意：实际暴露的档位以配置里的模型条目为准，这里与之保持一致。
             model.variants = [
               { id: "none", settings: { reasoningEffort: "none" } },
-              { id: "minimal", settings: { reasoningEffort: "minimal" } },
-              { id: "low", settings: { reasoningEffort: "low" } },
               { id: "medium", settings: { reasoningEffort: "medium" } },
-              { id: "high", settings: { reasoningEffort: "high" } },
-              { id: "xhigh", settings: { reasoningEffort: "xhigh" } },
               { id: "max", settings: { reasoningEffort: "max" } },
             ]
             model.time = { released: 0 }
@@ -986,19 +1013,16 @@ export default {
           log(`OVERFLOW need=${need} -> ${choice.id} (window=${choice.context}); rely on host compaction and one retry`)
         }
 
-        // 按强度就近映射：high 没有时向上找 xhigh/max，向下找 medium/low…
-        // 只重映射请求体里已经存在的 effort 字段。宿主可能用 "default" 变体发出
-        // 不带 effort 的请求；此时绝不能从目标变体注入 reasoningEffort，否则会被
-        // 不接受该参数的上游直接 400 拒绝。
-        const target = models.find((x) => x.id === choice.id)
-        const targetVariants = target?.variants ?? []
-        const requestedVariant = event.model?.variant
-        // default 是虚拟别名的人造变体：宿主机已按别名构建好请求体，这里不能再把
-        // 目标真实变体的 settings 写进 body。实测两次事故（2026-12-10）：
+        // 只对显式选择的非 default 变体做映射，且只改写请求体里已有的 effort 槽位。
+        // default 是虚拟别名的人造变体：宿主机已按别名构建好请求体，这里不能动。
+        // 实测两次事故（2026-12-10）：
         //   - 改写已有 reasoningEffort → Zen 网关对每个免费模型回 FreeUsageLimit；
         //   - 拷贝含 reasoningSummary 的 settings → openai-responses 协议直接拒绝
         //     "reasoningSummary: cannot be represented"。
-        // 只对显式选择的非 default 变体做映射。
+        // 后一条对显式变体同样成立，所以任何变体都只改 effort，不拷贝其他 settings。
+        const target = models.find((x) => x.id === choice.id)
+        const targetVariants = target?.variants ?? []
+        const requestedVariant = event.model?.variant
         if (requestedVariant && requestedVariant !== "default" && targetVariants.length && body && typeof body === "object") {
           const ids = targetVariants.map((v) => v?.id ?? v)
           if (!ids.includes(requestedVariant)) {
@@ -1006,17 +1030,10 @@ export default {
             if (chosen) {
               const hit = targetVariants.find((v) => (v?.id ?? v) === chosen)
               const settings = hit?.settings && typeof hit.settings === "object" ? hit.settings : {}
-              const effortKeys = EFFORT_KEYS.filter((k) => Object.prototype.hasOwnProperty.call(body, k))
-              const effort = EFFORT_KEYS.map((k) => settings[k]).find((v) => typeof v === "string" && v)
-                ?? (EFFORT_ORDER.includes(chosen) ? chosen : null)
-              for (const [k, v] of Object.entries(settings)) {
-                if (EFFORT_KEYS.includes(k)) continue
-                // 上游已拒绝的参数不再从变体 settings 写回，否则会陷入剥离→写回→400 的循环。
-                if (strip?.params.has(k)) continue
-                body[k] = v
+              const effort = variantEffort(settings, chosen)
+              if (effort && remapEffort(body, effort)) {
+                log(`VARIANT remap ${requestedVariant} -> ${chosen} (${effort}) for ${choice.id}`)
               }
-              if (effort) for (const k of effortKeys) body[k] = effort
-              log(`VARIANT remap ${requestedVariant} -> ${chosen} for ${choice.id}`)
             }
           }
         }

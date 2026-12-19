@@ -27,12 +27,24 @@ for the Git release and local-directory options.
   model for 30 minutes by default and permits a bounded retry; other 400s are
   neither retried nor cooled unless listed below. Ambiguous concurrent failures
   are not attributed or retried under this exception.
-- Variant remap: when the requested variant is not offered by the selected
-  model, the nearest supported level is used. Only reasoning-effort fields
-  already present in the request are remapped; the plugin never adds
-  `reasoningEffort` to a request that did not carry one. The alias's synthetic
-  `default` variant is never remapped and no variant settings are injected for
-  it. A 400 that names an
+- Reasoning tiers: the alias offers three tiers, `none`, `medium` and `max`. A
+  tier is only a request parameter; it never decides which free model serves
+  the request. When the selected model does not offer the requested tier, the
+  nearest one is used, preferring the stronger level: `medium` runs as `high`
+  on a model that only has `low`/`high`, and `max` runs at the model's own top
+  tier (`xhigh` where that is the ceiling). `none` lands on the model's
+  lightest tier (`low` on `deepseek-v4.1-flash-free`, `minimal` on
+  `muse-ember-1.1-free`) and only turns thinking off on models that offer
+  `none` themselves. Models that declare no tiers receive the parameter
+  unchanged. See [Reasoning tiers](#reasoning-tiers) for how the host decides
+  which tiers the alias exposes.
+- Variant remap: only reasoning-effort fields already present in the request
+  are rewritten (`reasoningEffort`, `reasoning_effort`, or `reasoning.effort`
+  on Responses requests). The plugin never adds an effort field to a request
+  that did not carry one, and never copies other variant settings such as
+  `reasoningSummary` into the request, because those are provider options
+  rather than wire fields. The alias's synthetic `default` variant is never
+  remapped. A 400 that names an
   unsupported parameter removes that parameter for the session and permits a
   bounded retry without cooling the model.
 - Retry hooks cannot bypass OpenCode's [built-in maximum attempt count](https://opencode.ai/docs/build/plugins/server/#retry-policy).
@@ -50,6 +62,33 @@ for the Git release and local-directory options.
   empty, the request still fails closed.
 - Tested offline in isolated environments (unit/integration checks, no real
   inference).
+
+## Reasoning tiers
+
+The tiers the host exposes for the alias come from the alias entry in
+`opencode.json(c)`, not from the plugin's registration. Declare them on that
+entry, or the host supplies its own default set:
+
+```jsonc
+"providers": {
+  "opencode": {
+    "models": {
+      "free-rotate": {
+        "capabilities": {
+          "tools": true,
+          "input": ["text", "image"],
+          "output": ["text"],
+          "reasoning": { "supported": true, "effort": ["none", "medium", "max"] }
+        }
+      }
+    }
+  }
+}
+```
+
+`none` has to be listed in `effort`: on OpenCode 2.6.0, `toggle: true` did not
+add a `none` variant for this entry. Keep the entry and the plugin's
+registration in sync when changing tiers.
 
 ## Configuration (optional)
 
@@ -110,7 +149,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.3.6'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.3.7'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 

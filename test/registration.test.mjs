@@ -174,11 +174,7 @@ test("注册：V2 model.transform 注册 opencode/free-rotate，不修改默认�
   assert.deepEqual(draft.capabilities, { tools: true, input: ["text", "image"], output: ["text"] })
   assert.deepEqual(draft.variants, [
     { id: "none", settings: { reasoningEffort: "none" } },
-    { id: "minimal", settings: { reasoningEffort: "minimal" } },
-    { id: "low", settings: { reasoningEffort: "low" } },
     { id: "medium", settings: { reasoningEffort: "medium" } },
-    { id: "high", settings: { reasoningEffort: "high" } },
-    { id: "xhigh", settings: { reasoningEffort: "xhigh" } },
     { id: "max", settings: { reasoningEffort: "max" } },
   ])
   assert.equal(typeof draft.time.released, "number")
