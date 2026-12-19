@@ -13,6 +13,10 @@ for the Git release and local-directory options.
 - Runtime free-model discovery from OpenCode's live catalog (60s TTL,
   `model.updated` invalidation). Unknown pricing fails closed: the pool empties
   rather than routing to a paid model.
+- Catalog status is not a filter: every zero-priced `opencode` model counts,
+  whether it is `active`, `alpha`, `beta` or `deprecated`. Beta free models can
+  have their own daily request limit; deprecated ones answer 410 and are cooled
+  and rotated past. Host-disabled models (`enabled: false`) are still skipped.
 - Vision routing: image requests only go to models with confirmed `image`
   input; unknown attachment types are treated conservatively.
 - Session stickiness, 429 `Retry-After` cooldowns persisted across restarts,
@@ -149,7 +153,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.3.7'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.3.8'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 

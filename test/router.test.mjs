@@ -65,7 +65,6 @@ const models = [
   mkModel("novision-free"),
   mkModel("paid-free", { cost: [{ input: 1, output: 2 }] }),
   mkModel("disabled-free", { enabled: false }),
-  mkModel("inactive-free", { status: "disabled" }),
   mkModel("excluded-free"),
   mkModel("other-proxy", { providerID: "other" }),
   mkModel("free-rotate"),

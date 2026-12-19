@@ -256,7 +256,6 @@ test("定价：所有已知免费字段必须显式为零，缺失/非零/付费
       delete m.id
       return m
     })(),
-    "inactive": model("x", { status: "deprecated" }),
     "self": model("free-rotate"),
     "excluded": model("x"),
   }
@@ -264,6 +263,48 @@ test("定价：所有已知免费字段必须显式为零，缺失/非零/付费
     const excluded = name === "excluded" ? ["x"] : []
     assert.equal(isFreeModel(candidate, "free-rotate", excluded), false, name)
   }
+})
+
+test("定价：目录状态不是过滤条件，零价的 beta / alpha / deprecated 一视同仁", () => {
+  for (const status of ["active", "beta", "alpha", "deprecated", undefined]) {
+    const candidate = model("x", status === undefined ? {} : { status })
+    assert.equal(isFreeModel(candidate, "free-rotate", []), true, `status=${status ?? "<missing>"}`)
+  }
+})
+
+test("路由：零价的 beta 模型会被选中，429 后冷却并轮换到下一个", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["beta-free", "fallback-free"], retryDelayMs: 5 },
+    models: [
+      model("beta-free", { status: "beta" }),
+      model("fallback-free", { status: "active" }),
+      model("free-rotate"),
+    ],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "beta-route" })
+  assert.equal(first.body.model, "beta-free", "zero-priced beta models are part of the pool")
+
+  await respond(live.hooks, {
+    sessionID: "beta-route",
+    status: 429,
+    body: JSON.stringify({ error: { message: "Free usage limit reached" } }),
+    retryAfter: 3,
+  })
+  const retryEvent = {
+    sessionID: "beta-route",
+    kind: "primary",
+    attempt: 2,
+    model: { providerID: "opencode", id: "free-rotate" },
+    error: { status: 429, type: "provider.free-limit", message: "Free usage limit reached" },
+  }
+  await live.hooks.retry(retryEvent)
+  assert.deepEqual(retryEvent.decision, { retry: true, delay: 5 }, "429 is retried after cooling the beta model")
+
+  const second = await request(live.hooks, { sessionID: "beta-route" })
+  assert.equal(second.body.model, "fallback-free", "the cooled beta model is skipped on the retry")
+  await respond(live.hooks, { sessionID: "beta-route" })
+  await live.dispose?.()
 })
 
 test("路由：只选显式免费的 opencode 模型，付费/Go/缺价模型不会被选中", async (t) => {

@@ -638,13 +638,15 @@ export function sweepMemory({ pending, sticky, assigned, stripped }, now = Date.
 // - providerID 必须精确等于 "opencode"（opencode-go 是订阅渠道，自动排除）
 // - 价签必须同时给出 input/output/cache.read/cache.write，且全部为 0
 // - 任一字段缺失、非数组、空数组或非零都拒绝（绝不当成免费）
+// - 目录状态（active / alpha / beta / deprecated）不是过滤条件：beta 免费模型
+//   同样可用（例如 subq 有独立的每日限额）；已下线模型返回 410 时按不可用
+//   冷却并轮换。宿主层面禁用（enabled !== true）的仍然排除。
 export const isFreeModel = (m, autoModelID, exclude) =>
   m?.providerID === "opencode" &&
   typeof m.id === "string" &&
   m.id.length > 0 &&
   m.id !== autoModelID &&
   m.enabled === true &&
-  m.status === "active" &&
   !exclude.includes(m.id) &&
   Array.isArray(m.cost) &&
   m.cost.length > 0 &&
