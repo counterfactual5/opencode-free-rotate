@@ -23,7 +23,8 @@ test('isolated mocked context boundaries, overflow, vision, cooldown and retry',
   t.after(() => { for (const [k, v] of Object.entries(old)) v === undefined ? delete process.env[k] : process.env[k] = v; fs.rmSync(root, { recursive: true, force: true }) })
   const project = path.join(root, 'project')
   fs.mkdirSync(path.join(project, '.opencode'), { recursive: true })
-  fs.writeFileSync(path.join(project, '.opencode', 'free-rotate.json'), JSON.stringify({ contextReserve: 32000, explore: 0, prefer: ['small', 'medium', 'large'], retryDelayMs: 7 }))
+  // 按 prefer 策略写的用例：显式固定，不随默认策略变化。
+  fs.writeFileSync(path.join(project, '.opencode', 'free-rotate.json'), JSON.stringify({ strategy: 'prefer', contextReserve: 32000, explore: 0, prefer: ['small', 'medium', 'large'], retryDelayMs: 7 }))
   const model = (id, context, image = false) => ({ id, providerID: 'opencode', enabled: true, status: 'active', cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }], limit: { context, output: 8000 }, capabilities: { input: image ? ['text', 'image'] : ['text'] } })
   const hooks = {}
   const dispose = await plugin.setup({ location: { directory: project }, model: { list: async () => [model('small', 20000), model('medium', 100000, true), model('large', 200000, true)] }, event: { subscribe: async function* () {} }, session: { hook: async (name, fn) => { hooks[name] = fn } } })

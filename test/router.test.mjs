@@ -37,6 +37,8 @@ const cfg = {
   contextReserve: 100,
   catalogTtlMs: 60_000,
   explore: 0,
+  // 本脚本按 prefer 策略断言固定顺序：显式固定，不随默认策略变化。
+  strategy: "prefer",
   prefer: ["alpha-free", "beta-free", "small-free"],
   exclude: ["excluded-free"],
 }

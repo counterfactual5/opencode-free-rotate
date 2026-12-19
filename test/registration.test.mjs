@@ -44,7 +44,8 @@ function isolate(t, { config, globalConfig, models = [], transform = "capture" }
   process.env.XDG_CONFIG_HOME = configHome
   process.env.XDG_STATE_HOME = stateHome
 
-  if (config) fs.writeFileSync(path.join(project, ".opencode", "free-rotate.json"), JSON.stringify(config))
+  // 这些用例是按 prefer 策略写的（依赖固定顺序做断言），显式固定，避免随默认策略变化。
+  if (config) fs.writeFileSync(path.join(project, ".opencode", "free-rotate.json"), JSON.stringify({ strategy: "prefer", ...config }))
   if (globalConfig) fs.writeFileSync(path.join(configHome, "opencode", "free-rotate.json"), globalConfig)
 
   t.after(() => {

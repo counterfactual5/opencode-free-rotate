@@ -9,8 +9,8 @@ import path from "path"
 // 历史不可重建，绝不删 ID 发 delta，也绝不转发给未经确认的上游。
 // 可选配置：项目 .opencode/free-rotate.json 或 ~/.config/opencode/free-rotate.json，
 // 只读 autoModelID / shortCooldownMs / freeLimitCooldownMs / retryDelayMs /
-// contextReserve / catalogTtlMs / explore / prefer / exclude / unavailableCooldownMs；
-// tiers 等旧字段忽略。
+// contextReserve / catalogTtlMs / strategy / explore / prefer / exclude /
+// unavailableCooldownMs；tiers 等旧字段忽略。
 
 const DEFAULTS = {
   autoModelID: "free-rotate",
@@ -19,6 +19,9 @@ const DEFAULTS = {
   retryDelayMs: 300,
   contextReserve: 32_000,
   catalogTtlMs: 60_000,
+  // round-robin：每个新会话领轮询环上的下一个模型，会话内保持粘性。
+  // prefer：始终优先 prefer 列表里最靠前的可用模型（旧行为）。
+  strategy: "round-robin",
   explore: 0.1,
   prefer: [],
   exclude: [],
@@ -459,6 +462,7 @@ function errorRetryAfter(error) {
 // ---- 卫生层：冷却跨重启持久化 + 会话内存清理 ----
 // 单独文件，绝不触碰用户既有的 free-rotate.state.json。
 const COOLDOWN_FILE = "free-rotate.cooldowns.json"
+const ROUND_ROBIN_FILE = "free-rotate.round-robin.json"
 const COOLDOWN_REFRESH_MS = 5_000
 const MAX_COOLDOWN_ENTRIES = 200
 const PENDING_TTL_MS = 60 * 60_000 // 超过 1 小时仍无响应的请求视为已死
@@ -602,7 +606,7 @@ export function writeCooldown(file, model, until, reason, now = Date.now()) {
 }
 
 // 只清理已完成或明显超时的请求；新近仍进行中的请求保留。
-export function sweepMemory({ pending, sticky, assigned, stripped }, now = Date.now(), limits = {}) {
+export function sweepMemory({ pending, sticky, assigned, stripped, lastModel }, now = Date.now(), limits = {}) {
   const pendingTtlMs = limits.pendingTtlMs ?? PENDING_TTL_MS
   const pendingOkTtlMs = limits.pendingOkTtlMs ?? PENDING_OK_TTL_MS
   const stickyTtlMs = limits.stickyTtlMs ?? STICKY_TTL_MS
@@ -632,6 +636,41 @@ export function sweepMemory({ pending, sticky, assigned, stripped }, now = Date.
     }
     while (stripped.size > maxSessions) stripped.delete(stripped.keys().next().value)
   }
+  // 轮询模式下记录会话上一次用的模型，失败后从它的下一个继续；与 assigned 同寿命。
+  if (lastModel) {
+    for (const [key, rec] of lastModel) {
+      if (!rec || now - (rec.at ?? 0) > assignedTtlMs) lastModel.delete(key)
+    }
+    while (lastModel.size > maxSessions) lastModel.delete(lastModel.keys().next().value)
+  }
+}
+
+// 轮询计数器：跨进程共享，保证多个项目、多个子代理是真正轮流，而不是各算各的。
+// 读→递增→写在目录锁内完成；拿不到锁或读写失败时退回进程内计数，绝不阻塞请求。
+export function nextRoundRobin(file, fallback = { next: () => Math.floor(Math.random() * 1e9) }) {
+  const lock = `${file}.lock`
+  let locked = false
+  try {
+    locked = acquireDirLock(lock)
+  } catch {
+    locked = false
+  }
+  if (!locked) return fallback.next()
+  try {
+    let n = 0
+    try {
+      n = Number(JSON.parse(fs.readFileSync(file, "utf8"))?.n)
+    } catch {}
+    if (!Number.isSafeInteger(n) || n < 0) n = 0
+    writeJsonAtomic(file, { version: 1, n: n + 1 })
+    return n
+  } catch {
+    return fallback.next()
+  } finally {
+    try {
+      fs.rmdirSync(lock)
+    } catch {}
+  }
 }
 
 // 只接受 opencode 主目录里的明确零价模型：
@@ -652,6 +691,22 @@ export const isFreeModel = (m, autoModelID, exclude) =>
   m.cost.length > 0 &&
   m.cost.every((c) => c?.input === 0 && c?.output === 0 && c?.cache?.read === 0 && c?.cache?.write === 0)
 
+// 轮询环按模型 id 排序，顺序不随目录返回顺序漂移。
+const byId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+
+// 从 prev 在环上的下一个起，找第一个仍可用的模型；不返回 prev 自己。
+// 环必须包含已冷却的模型，否则上一个模型（刚被冷却）无法定位。
+const nextOnRing = (fits, ok, prev) => {
+  if (!prev) return null
+  const ring = [...fits].sort(byId)
+  const at = ring.findIndex((m) => m.id === prev)
+  for (let d = 1; at >= 0 && d < ring.length; d++) {
+    const next = ring[(at + d) % ring.length]
+    if (ok.includes(next)) return next
+  }
+  return null
+}
+
 export default {
   id: "local.free-rotate",
   async setup(ctx) {
@@ -667,10 +722,11 @@ export default {
     const dataDir = stateDir
     const logFile = path.join(dataDir, "free-rotate.log")
     const cooldownFile = path.join(dataDir, COOLDOWN_FILE)
+    const roundRobinFile = path.join(dataDir, ROUND_ROBIN_FILE)
     try {
       fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 })
       fs.chmodSync(dataDir, 0o700)
-      for (const file of [logFile, cooldownFile]) if (fs.existsSync(file)) fs.chmodSync(file, 0o600)
+      for (const file of [logFile, cooldownFile, roundRobinFile]) if (fs.existsSync(file)) fs.chmodSync(file, 0o600)
     } catch {}
 
     let userCfg = {}
@@ -687,6 +743,8 @@ export default {
       retryDelayMs: userCfg.retryDelayMs ?? DEFAULTS.retryDelayMs,
       contextReserve: userCfg.contextReserve ?? DEFAULTS.contextReserve,
       catalogTtlMs: userCfg.catalogTtlMs ?? DEFAULTS.catalogTtlMs,
+      // 只接受已知的两个策略名；其余值回退默认，避免拼写错误悄悄改变行为。
+      strategy: userCfg.strategy === "prefer" ? "prefer" : DEFAULTS.strategy,
       explore: userCfg.explore ?? DEFAULTS.explore,
       prefer: Array.isArray(userCfg.prefer) ? userCfg.prefer : DEFAULTS.prefer,
       exclude: Array.isArray(userCfg.exclude) ? userCfg.exclude : DEFAULTS.exclude,
@@ -819,8 +877,13 @@ export default {
     }
     const sticky = new Map() // sessionID -> { model, at }（仅路由粘性）
     const pending = new Map() // `${sessionID}:${kind}` -> [{ model, reqId, done, ok, at }]
-    // 已分配过模型的会话：重试时不探索，确定性选下一个最优
+    // 已分配过模型的会话：重试时不探索，确定性选下一个
     const assigned = new Map() // sessionID -> 最近一次分配时间
+    // 轮询模式下会话上一次用的模型：失败后从它在环上的下一个继续。
+    const lastModel = new Map() // sessionID -> { model, at }
+    // 拿不到共享计数时的进程内兜底；各进程各算各的，但仍能分散负载。
+    let roundRobinLocal = 0
+    const nextTurn = () => nextRoundRobin(roundRobinFile, { next: () => roundRobinLocal++ })
     // 上游明确拒绝的请求参数：按 session/kind 记录，后续请求（含重试）先剥离。
     const stripped = new Map() // `${sessionID}:${kind}` -> { params:Set, at }
     const rememberStripped = (key, params) => {
@@ -878,22 +941,39 @@ export default {
         return i === -1 ? cfg.prefer.length : i
       }
       const fits = models.filter((m) => eligible(m, hasImage, need))
-      const ok = fits
-        .filter((m) => !(cooldown.get(m.id)?.until > now))
-        .sort((a, b) => rank(a) - rank(b))
+      const ok = fits.filter((m) => !(cooldown.get(m.id)?.until > now))
       if (ok.length) {
         const stick = sticky.get(sessionID)?.model
         const cur = ok.find((m) => m.id === stick)
         if (cur) {
           sticky.set(sessionID, { model: cur.id, at: now })
+          lastModel.set(sessionID, { model: cur.id, at: now })
           return { ...cur, why: "sticky" }
         }
         const first = !assigned.has(sessionID)
         assigned.set(sessionID, now)
-        if (first && cfg.explore > 0 && ok.length > 1 && Math.random() < cfg.explore) {
-          return { ...ok[1 + Math.floor(Math.random() * (ok.length - 1))], why: "explore" }
+        let picked
+        if (cfg.strategy === "prefer") {
+          ok.sort((a, b) => rank(a) - rank(b))
+          if (first && cfg.explore > 0 && ok.length > 1 && Math.random() < cfg.explore) {
+            picked = { model: ok[1 + Math.floor(Math.random() * (ok.length - 1))], why: "explore" }
+          } else {
+            picked = { model: ok[0], why: first ? "first" : "retry-best" }
+          }
+        } else {
+          // 轮询：环按模型 id 排序，不随目录返回顺序漂移。
+          ok.sort(byId)
+          if (first) {
+            const turn = nextTurn()
+            picked = { model: ok[turn % ok.length], why: "first" }
+            log(`ROUND_ROBIN turn=${turn} -> ${picked.model.id}`)
+          } else {
+            // 重试：从上一个模型在环上的下一个继续，而不是回到开头。
+            picked = { model: nextOnRing(fits, ok, lastModel.get(sessionID)?.model) ?? ok[nextTurn() % ok.length], why: "retry-best" }
+          }
         }
-        return { ...ok[0], why: first ? "first" : "retry-best" }
+        lastModel.set(sessionID, { model: picked.model.id, at: now })
+        return { ...picked.model, why: picked.why }
       }
       // No model fits the current prompt: send it to the widest available model
       // so the host's overflow recovery (compaction + one retry) can take over.
@@ -928,7 +1008,7 @@ export default {
     }
 
     log(
-      `loaded: catalog=runtime(ctx.model.list) prefer=${cfg.prefer.length} exclude=${cfg.exclude.length} cooldown={persisted:${cooldown.size}}`,
+      `loaded: catalog=runtime(ctx.model.list) strategy=${cfg.strategy} prefer=${cfg.prefer.length} exclude=${cfg.exclude.length} cooldown={persisted:${cooldown.size}}`,
     )
 
     await ctx.session.hook(
@@ -972,7 +1052,7 @@ export default {
           }
         }
         refreshCooldowns(now)
-        sweepMemory({ pending, sticky, assigned, stripped }, now)
+        sweepMemory({ pending, sticky, assigned, stripped, lastModel }, now)
         const isResponses = Array.isArray(body.input) || typeof body.input === "string" || typeof body.previous_response_id === "string"
         const payloadItems = isResponses ? body.input : body.messages
         const hasImage = isResponses ? responsesHasImage(payloadItems) : messageHasImage(payloadItems)

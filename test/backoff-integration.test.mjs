@@ -21,7 +21,7 @@ test('mock hook lifecycle: unavailable, concurrent responses, restart, retry and
   })
   const project = path.join(root, 'project')
   fs.mkdirSync(path.join(project, '.opencode'), { recursive: true })
-  fs.writeFileSync(path.join(project, '.opencode', 'free-rotate.json'), JSON.stringify({ unavailableCooldownMs: 1000, explore: 0, retryDelayMs: 7 }))
+  fs.writeFileSync(path.join(project, '.opencode', 'free-rotate.json'), JSON.stringify({ strategy: 'prefer', unavailableCooldownMs: 1000, explore: 0, retryDelayMs: 7 }))
   const state = path.join(root, 'state', 'opencode', 'free-rotate', 'free-rotate.cooldowns.json')
   const model = id => ({ id, providerID: 'opencode', enabled: true, status: 'active', cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }], limit: { context: 100000, output: 1000 }, capabilities: { input: ['text'] } })
   async function start() {

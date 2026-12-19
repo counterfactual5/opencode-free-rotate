@@ -19,6 +19,14 @@ for the Git release and local-directory options.
   and rotated past. Host-disabled models (`enabled: false`) are still skipped.
 - Vision routing: image requests only go to models with confirmed `image`
   input; unknown attachment types are treated conservatively.
+- Round-robin by default: each new session, including every subagent, takes
+  the next model on a ring sorted by model id, so load and quota spread across
+  the pool instead of piling onto one preferred model. Cooling models are
+  skipped, and a session stays on its model until that model fails; the retry
+  then continues from the next model on the ring. The turn counter is shared
+  across processes and survives restarts. `strategy: "prefer"` restores the
+  older behaviour of always trying the `prefer` list first; see
+  [Selection strategy](#selection-strategy).
 - Session stickiness, 429 `Retry-After` cooldowns persisted across restarts,
   non-recoverable 4xx neither retried nor cooled, all-cooling fails closed.
 - Explicit failure when nothing can serve a request (empty pool, every model
@@ -101,12 +109,30 @@ global OpenCode config directory (`~/.config/opencode/free-rotate.json`):
 
 ```json
 {
+  "strategy": "round-robin",
   "contextReserve": 32000,
   "unavailableCooldownMs": 1800000,
-  "prefer": ["deepseek-v4.1-flash-free"],
   "exclude": ["some-free-model"]
 }
 ```
+
+### Selection strategy
+
+`strategy` selects how a new session picks its model:
+
+| Value | Behaviour |
+| --- | --- |
+| `round-robin` (default) | Every new session takes the next model on a ring sorted by model id. `prefer` and `explore` are ignored. |
+| `prefer` | Always try the `prefer` list first, in order. `explore` still applies. |
+
+Any other value falls back to `round-robin`. Under both strategies a session
+keeps its model until that model fails, image and context requirements are
+enforced, and cooling models are skipped. After a failure the retry continues
+from the next model on the ring rather than from its start.
+
+The round-robin counter lives in `free-rotate.round-robin.json` under the state
+directory and is shared by every process. If it cannot be read or written, the
+process falls back to its own counter and the request still proceeds.
 
 ## Context limits
 
@@ -131,7 +157,7 @@ message in plain text or a JSON `error.message`; generic status codes and
 undocumented error codes alone are not treated as model failures.
 
 Other keys: `shortCooldownMs`, `freeLimitCooldownMs`, `retryDelayMs`,
-`contextReserve`, `catalogTtlMs`, `explore`, `prefer`, `exclude`.
+`contextReserve`, `catalogTtlMs`, `strategy`, `explore`, `prefer`, `exclude`.
 
 ## Install
 
@@ -153,7 +179,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.3.8'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.3.9'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 
@@ -180,4 +206,4 @@ see [SECURITY.md](SECURITY.md).
 Most heavy model routers maintain external benchmark feeds (like LMArena or Artificial Analysis) to dynamically rank models by reasoning intelligence. **`opencode-free-rotate` takes a different approach: on free tiers, availability beats benchmarks.**
 
 - **Reliability over Static Scores**: A "smarter" model that currently returns a `429 Rate Limited` or `500 Server Error` has 0% utility. This router prioritizes getting a working response right now, instantly failing over through the healthy candidate chain.
-- **Tailoring via `prefer`**: If you prefer specific model families for heavier coding tasks (such as DeepSeek), you can order them using the `prefer` array in your `free-rotate.json` configuration, letting you guide intelligence without the bloat of an external scoring engine.
+- **Opt-in tailoring via `prefer`**: Round-robin is the default because free-tier quota is the scarce resource. If you would rather favour specific model families for heavier coding tasks (such as DeepSeek), set `"strategy": "prefer"` and order them in the `prefer` array in your `free-rotate.json`, letting you guide intelligence without the bloat of an external scoring engine.

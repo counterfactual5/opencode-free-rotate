@@ -78,7 +78,8 @@ function isolate(t, { config = { explore: 0 }, models = [] } = {}) {
   process.env.XDG_CONFIG_HOME = configHome
   process.env.XDG_STATE_HOME = stateHome
 
-  fs.writeFileSync(path.join(project, ".opencode", "free-rotate.json"), JSON.stringify(config))
+  // 按 prefer 策略写的用例：显式固定，不随默认策略变化。
+  fs.writeFileSync(path.join(project, ".opencode", "free-rotate.json"), JSON.stringify({ strategy: "prefer", ...config }))
 
   t.after(() => {
     for (const [key, value] of Object.entries(previous)) {
