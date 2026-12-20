@@ -1331,10 +1331,10 @@ export default {
         }
         const retryAfter = parseRetryAfter(res.headers.get("retry-after"))
         const unsupportedParams = res.status === 400 ? parseUnsupportedParams(message) : []
-        // 网关对免费额度耗尽有两种表现：429（多数模型），以及 400 + "Free usage
-        // limit reached"（实测 iceman）。后者必须同样按限额处理，否则它会每轮被再探一次。
+        // 只要上游明确说额度耗尽（无论返回 429、400 还是其他状态码），
+        // 一律按免费额度耗尽处理：冷却、垫底、轮换。
         const freeLimit = /FreeUsageLimit|Free usage limit/i.test(message)
-        if (res.status === 429 || (res.status === 400 && freeLimit)) {
+        if (res.status === 429 || freeLimit) {
           const until = retryAfter ?? (freeLimit ? nextUtcMidnight() : Date.now() + cfg.shortCooldownMs)
           setCooldown(rec.model, until, freeLimit ? "FreeUsageLimit" : "http-429")
         } else if ((res.status === 400 || res.status === 410) && classifyProviderError(message) === "model-unavailable") {
@@ -1405,7 +1405,7 @@ export default {
         if (rec && !rec.done) {
           rec.done = true
           removePending(key, rec)
-          if (status === 429 || (status === 400 && freeLimit)) {
+          if (status === 429 || status === 400 && freeLimit) {
             const until = errorRetryAfter(e) ?? (status === 400 ? nextUtcMidnight() : Date.now() + cfg.freeLimitCooldownMs)
             setCooldown(rec.model, until, status === 400 ? "FreeUsageLimit" : "rate-limit")
           } else if (status >= 500) {
@@ -1427,7 +1427,7 @@ export default {
         // 不可恢复 4xx（400/404/422/401/403）不盲目轮换，但 unsupported-parameter
         // 可以通过剥离参数做一次有界重试。
         const typeRetryable = /rate-limit|quota|internal|transport|timeout|overloaded|unavailable/i.test(e.type ?? "")
-        const retryable = status === 429 || (status === 400 && freeLimit) || status >= 500 || (status < 400 && typeRetryable)
+        const retryable = status === 429 || status === 400 && freeLimit || status >= 500 || (status < 400 && typeRetryable)
         const status408 = status === 408
         const bounded = Number.isInteger(event.attempt) && event.attempt <= Math.max(1, catalog?.length ?? 0)
         const unsupportedRetry = unsupported && (Number.isInteger(event.attempt) ? bounded : true)
