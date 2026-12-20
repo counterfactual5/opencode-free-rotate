@@ -1405,9 +1405,9 @@ export default {
         if (rec && !rec.done) {
           rec.done = true
           removePending(key, rec)
-          if (status === 429 || status === 400 && freeLimit) {
-            const until = errorRetryAfter(e) ?? (status === 400 ? nextUtcMidnight() : Date.now() + cfg.freeLimitCooldownMs)
-            setCooldown(rec.model, until, status === 400 ? "FreeUsageLimit" : "rate-limit")
+          if (status === 429 || freeLimit) {
+            const until = errorRetryAfter(e) ?? (freeLimit ? nextUtcMidnight() : Date.now() + cfg.freeLimitCooldownMs)
+            setCooldown(rec.model, until, freeLimit ? "FreeUsageLimit" : "rate-limit")
           } else if (status >= 500) {
             setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `retry-${e.type ?? status}`)
           } else if (unavailable && !rec.unavailable) {
@@ -1427,11 +1427,11 @@ export default {
         // 不可恢复 4xx（400/404/422/401/403）不盲目轮换，但 unsupported-parameter
         // 可以通过剥离参数做一次有界重试。
         const typeRetryable = /rate-limit|quota|internal|transport|timeout|overloaded|unavailable/i.test(e.type ?? "")
-        const retryable = status === 429 || status === 400 && freeLimit || status >= 500 || (status < 400 && typeRetryable)
+        const retryable = status === 429 || freeLimit || status >= 500 || (status < 400 && typeRetryable)
         const status408 = status === 408
         const bounded = Number.isInteger(event.attempt) && event.attempt <= Math.max(1, catalog?.length ?? 0)
         const unsupportedRetry = unsupported && (Number.isInteger(event.attempt) ? bounded : true)
-        log(`RETRY attempt=${event.attempt} model=${rec?.model ?? "?"} type=${e.type} status=${e.status ?? "-"}${status408 ? " (408 single retry)" : ""}${status === 400 && freeLimit ? " (400 free-limit)" : ""}${unsupported ? " (unsupported-param)" : ""}${ambiguous ? " (ambiguous)" : ""}`)
+        log(`RETRY attempt=${event.attempt} model=${rec?.model ?? "?"} type=${e.type} status=${e.status ?? "-"}${status408 ? " (408 single retry)" : ""}${freeLimit ? " (free-limit)" : ""}${unsupported ? " (unsupported-param)" : ""}${ambiguous ? " (ambiguous)" : ""}`)
         if (status408) {
           // 408 只重试一次：给短冷却既避免无限重试，又不会把模型长期逐出池子。
           if (rec) setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, "request-timeout")
