@@ -567,3 +567,71 @@ test("上下文溢出：图片请求没有视觉模型时仍失败关闭", async
   assert.equal(result.body.model, "free-rotate", "text-only models must never receive an image request")
   await live.dispose?.()
 })
+
+// 网关对部分模型的额度耗尽返回 400 + "Free usage limit reached"（实测 iceman-free），
+// 而不是 429。它必须和 429 一样按额度耗尽处理，否则该模型每轮都会被再探一次。
+const FREE_LIMIT_400 = "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models."
+
+test("响应 400 Free usage limit：按额度耗尽冷却并轮换（不是泛化 4xx）", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["alpha-free", "beta-free"] },
+    models: [model("alpha-free"), model("beta-free")],
+  })
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "fl-400" })
+  assert.equal(first.body.model, "alpha-free")
+
+  await respond(live.hooks, { sessionID: "fl-400", status: 400, body: FREE_LIMIT_400, retryAfter: 120 })
+  const cooled = readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).get("alpha-free")
+  assert.ok(cooled, "the quota-exhausted model must be cooled although the gateway answered 400")
+  assert.equal(cooled.reason, "FreeUsageLimit")
+  const secondsLeft = (cooled.until - Date.now()) / 1000
+  assert.ok(secondsLeft > 60 && secondsLeft <= 120, `Retry-After must be honoured (got ${secondsLeft.toFixed(0)}s)`)
+
+  // 同一会话的下一次请求轮换到下一个模型。
+  const second = await request(live.hooks, { sessionID: "fl-400" })
+  assert.equal(second.body.model, "beta-free", "the request rotates past the quota-exhausted model")
+  await respond(live.hooks, { sessionID: "fl-400" })
+  await live.dispose?.()
+})
+
+test("响应 400 Free usage limit 无 Retry-After：冷却到下一个 UTC 零点，并记入垫底", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["alpha-free", "beta-free"] },
+    models: [model("alpha-free"), model("beta-free")],
+  })
+  const live = await env.start()
+  await request(live.hooks, { sessionID: "fl-midnight" })
+  await respond(live.hooks, { sessionID: "fl-midnight", status: 400, body: FREE_LIMIT_400 })
+
+  const cooled = readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).get("alpha-free")
+  assert.ok(cooled, "cooled even without Retry-After")
+  const now = new Date()
+  const midnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)
+  assert.ok(Math.abs(cooled.until - midnight) < 2_000, "falls back to the next UTC midnight")
+  // 垫底记忆落盘：健康环会把它排到最后。
+  const rr = JSON.parse(fs.readFileSync(path.join(env.stateDir, "free-rotate.round-robin.json"), "utf8"))
+  assert.ok(rr.failAt?.["alpha-free"] > 0, "the failure is persisted as health memory")
+  await live.dispose?.()
+})
+
+test("重试 400 Free usage limit：允许重试（响应先到、归因记录已消费）", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["alpha-free", "beta-free"] },
+    models: [model("alpha-free"), model("beta-free")],
+  })
+  const live = await env.start()
+  await request(live.hooks, { sessionID: "fl-retry" })
+  await respond(live.hooks, { sessionID: "fl-retry", status: 400, body: FREE_LIMIT_400, retryAfter: 120 })
+
+  const event = {
+    sessionID: "fl-retry",
+    kind: "primary",
+    attempt: 2,
+    model: { providerID: "opencode", id: "free-rotate" },
+    error: { status: 400, type: "provider.invalid-request", message: FREE_LIMIT_400 },
+  }
+  await live.hooks.retry(event)
+  assert.deepEqual(event.decision, { retry: true, delay: 300 }, "a 400 free-limit must be retried so the request can rotate")
+  await live.dispose?.()
+})

@@ -1331,9 +1331,11 @@ export default {
         }
         const retryAfter = parseRetryAfter(res.headers.get("retry-after"))
         const unsupportedParams = res.status === 400 ? parseUnsupportedParams(message) : []
-        if (res.status === 429) {
-          const freeLimit = /FreeUsageLimit/i.test(message)
-          const until = freeLimit ? (retryAfter ?? nextUtcMidnight()) : (retryAfter ?? Date.now() + cfg.shortCooldownMs)
+        // 网关对免费额度耗尽有两种表现：429（多数模型），以及 400 + "Free usage
+        // limit reached"（实测 iceman）。后者必须同样按限额处理，否则它会每轮被再探一次。
+        const freeLimit = /FreeUsageLimit|Free usage limit/i.test(message)
+        if (res.status === 429 || (res.status === 400 && freeLimit)) {
+          const until = retryAfter ?? (freeLimit ? nextUtcMidnight() : Date.now() + cfg.shortCooldownMs)
           setCooldown(rec.model, until, freeLimit ? "FreeUsageLimit" : "http-429")
         } else if ((res.status === 400 || res.status === 410) && classifyProviderError(message) === "model-unavailable") {
           // 上游明确该模型不可用/已下线（400 unavailable、410 deprecated）：隔离一段时间，
@@ -1397,12 +1399,15 @@ export default {
         // 仅凭通用错误文本无法判定，这里再读取响应钩子已记录的不可用标记。
         const unavailable = (status === 400 || status === 410) && !!rec && (classifyProviderError(e.message) === "model-unavailable" || rec?.unavailable)
         const overflow = status === 400 && !!rec && isContextOverflow(e.message)
+        // 400 + "Free usage limit reached" 与 429 同属额度耗尽（不依赖 rec：
+        // 响应钩子可能已先消费掉归因记录，这里仍要允许重试并轮换）。
+        const freeLimit = /FreeUsageLimit|Free usage limit/i.test(String(e.message ?? ""))
         if (rec && !rec.done) {
           rec.done = true
           removePending(key, rec)
-          if (status === 429) {
-            const until = errorRetryAfter(e) ?? Date.now() + cfg.freeLimitCooldownMs
-            setCooldown(rec.model, until, "rate-limit")
+          if (status === 429 || (status === 400 && freeLimit)) {
+            const until = errorRetryAfter(e) ?? (status === 400 ? nextUtcMidnight() : Date.now() + cfg.freeLimitCooldownMs)
+            setCooldown(rec.model, until, status === 400 ? "FreeUsageLimit" : "rate-limit")
           } else if (status >= 500) {
             setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `retry-${e.type ?? status}`)
           } else if (unavailable && !rec.unavailable) {
@@ -1410,6 +1415,7 @@ export default {
           }
           // 4xx 客户端错误不冷却模型：换模型也修不好坏请求，只会逐次污染整个池。
           // unsupported-parameter 例外也不冷却：剥离参数后重试同一模型即可。
+          // 400 free-limit 例外见上：那是额度耗尽，必须冷却并轮换。
         }
         if (overflow) {
           log(`RETRY_CONTEXT_OVERFLOW model=${rec?.model ?? "?"}; no cooldown, host compaction handles it`)
@@ -1421,11 +1427,11 @@ export default {
         // 不可恢复 4xx（400/404/422/401/403）不盲目轮换，但 unsupported-parameter
         // 可以通过剥离参数做一次有界重试。
         const typeRetryable = /rate-limit|quota|internal|transport|timeout|overloaded|unavailable/i.test(e.type ?? "")
-        const retryable = status === 429 || status >= 500 || (status < 400 && typeRetryable)
+        const retryable = status === 429 || (status === 400 && freeLimit) || status >= 500 || (status < 400 && typeRetryable)
         const status408 = status === 408
         const bounded = Number.isInteger(event.attempt) && event.attempt <= Math.max(1, catalog?.length ?? 0)
         const unsupportedRetry = unsupported && (Number.isInteger(event.attempt) ? bounded : true)
-        log(`RETRY attempt=${event.attempt} model=${rec?.model ?? "?"} type=${e.type} status=${e.status ?? "-"}${status408 ? " (408 single retry)" : ""}${unsupported ? " (unsupported-param)" : ""}${ambiguous ? " (ambiguous)" : ""}`)
+        log(`RETRY attempt=${event.attempt} model=${rec?.model ?? "?"} type=${e.type} status=${e.status ?? "-"}${status408 ? " (408 single retry)" : ""}${status === 400 && freeLimit ? " (400 free-limit)" : ""}${unsupported ? " (unsupported-param)" : ""}${ambiguous ? " (ambiguous)" : ""}`)
         if (status408) {
           // 408 只重试一次：给短冷却既避免无限重试，又不会把模型长期逐出池子。
           if (rec) setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, "request-timeout")

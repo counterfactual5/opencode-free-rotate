@@ -42,6 +42,11 @@ for the Git release and local-directory options.
   model for 30 minutes by default and permits a bounded retry; other 400s are
   neither retried nor cooled unless listed below. Ambiguous concurrent failures
   are not attributed or retried under this exception.
+- Quota exhaustion is recognised on a 400 too. The gateway answers some models
+  (observed on `iceman-free`) with `400` plus `Free usage limit reached`
+  instead of `429`. That is treated as a free limit: the model is cooled until
+  `Retry-After` or the next UTC midnight, recorded in health memory, and the
+  request rotates to the next model.
 - Reasoning tiers: the alias offers three tiers, `none`, `medium` and `max`. A
   tier is only a request parameter; it never decides which free model serves
   the request. When the selected model does not offer the requested tier, the
@@ -185,7 +190,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.4.1'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.4.2'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 
