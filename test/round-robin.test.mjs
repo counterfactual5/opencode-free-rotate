@@ -166,7 +166,12 @@ test("模型被冷却后，重试从环上的下一个继续，而不是回到�
   assert.equal(onC.body.model, "c-free")
   await respond(liveWrap.hooks, { sessionID: "w3", status: 429, body: "rate limited" })
   const wrapped = await request(liveWrap.hooks, { sessionID: "w3" })
-  assert.equal(wrapped.body.model, "b-free", "the ring wraps around via the health order")
+  // w1/w2 的成功时间戳可能落在同一毫秒，环内排序回退按 id：落点是 a 或 b 都对，
+  // 关键是绝不回到刚失败的 c。
+  assert.ok(
+    ["a-free", "b-free"].includes(wrapped.body.model),
+    `the retry wraps to a healthy model, not the failed one (got ${wrapped.body.model})`,
+  )
   await respond(liveWrap.hooks, { sessionID: "w3" })
   await liveWrap.dispose?.()
 })
@@ -185,6 +190,8 @@ test("冷却中的模型被跳过，不计入轮询结果", async (t) => {
     const result = await request(live.hooks, { sessionID: id })
     picks.push(result.body.model)
     await respond(live.hooks, { sessionID: id })
+    // 成功时间戳的毫秒可能并列；留出间隔让“最近成功”的排序可确定。
+    await new Promise((r) => setTimeout(r, 5))
   }
   assert.ok(!picks.includes("b-free"), `cooling model must be skipped, got ${picks}`)
   // 轮询号 2、3、4；b 失败垫底，c 在 s4 成功后升到环首。
@@ -206,6 +213,8 @@ test("图片请求只在视觉模型组成的环上轮询", async (t) => {
     const result = await request(live.hooks, { sessionID: id, body: image })
     picks.push(result.body.model)
     await respond(live.hooks, { sessionID: id })
+    // 成功时间戳的毫秒可能并列；留出间隔让“最近成功”的排序可确定。
+    await new Promise((r) => setTimeout(r, 5))
   }
   // i2 的成功把 c 提到环首，i3 仍只在视觉模型里轮。
   assert.deepEqual(picks, ["b-free", "c-free", "c-free"])

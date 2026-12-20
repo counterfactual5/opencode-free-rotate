@@ -463,6 +463,8 @@ function errorRetryAfter(error) {
 // 单独文件，绝不触碰用户既有的 free-rotate.state.json。
 const COOLDOWN_FILE = "free-rotate.cooldowns.json"
 const ROUND_ROBIN_FILE = "free-rotate.round-robin.json"
+// 日志上限：超过 1MB 截断保留最近一半，避免只增不减。
+const LOG_MAX_BYTES = 1024 * 1024
 const COOLDOWN_REFRESH_MS = 5_000
 const MAX_COOLDOWN_ENTRIES = 200
 const PENDING_TTL_MS = 60 * 60_000 // 超过 1 小时仍无响应的请求视为已死
@@ -802,10 +804,27 @@ export default {
         : DEFAULTS.unavailableCooldownMs,
     }
 
+    // 日志只增不减会拖累磁盘：超过 1MB 时截断，保留最近一半。
+    const trimLog = () => {
+      const size = fs.statSync(logFile).size
+      if (size <= LOG_MAX_BYTES) return
+      const keepFrom = Math.floor(size / 2)
+      const buf = Buffer.alloc(size - keepFrom)
+      const fd = fs.openSync(logFile, "r")
+      try {
+        fs.readSync(fd, buf, 0, buf.length, keepFrom)
+      } finally {
+        fs.closeSync(fd)
+      }
+      // 对齐到下一行行首，避免截出的半行没法读。
+      const nl = buf.indexOf("\n")
+      fs.writeFileSync(logFile, nl >= 0 ? buf.subarray(nl + 1) : buf, { mode: 0o600 })
+    }
     const log = (msg) => {
       try {
         // 日志不含请求体、请求头、session ID 或用户配置值；错误信息先脱敏。
         fs.appendFileSync(logFile, `${new Date().toISOString()} pid=${process.pid} ${redactSecrets(msg)}\n`, { mode: 0o600 })
+        trimLog()
       } catch {}
     }
 

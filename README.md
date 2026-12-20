@@ -75,6 +75,9 @@ for the Git release and local-directory options.
   overflow recovery — automatic compaction plus one retry — can run. The model is
   not cooled on a context-overflow rejection; if compaction fails or the pool is
   empty, the request still fails closed.
+- Log hygiene: the route log (in the state directory, redacted, no session
+  IDs or prompts) is capped at ~1MB — beyond that the oldest half is
+  truncated, so it cannot grow unbounded.
 - Tested offline in isolated environments (unit/integration checks, no real
   inference).
 
@@ -182,7 +185,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.4.0'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.4.1'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 
