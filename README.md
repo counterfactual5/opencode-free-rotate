@@ -19,13 +19,16 @@ for the Git release and local-directory options.
   and rotated past. Host-disabled models (`enabled: false`) are still skipped.
 - Vision routing: image requests only go to models with confirmed `image`
   input; unknown attachment types are treated conservatively.
-- Round-robin by default: each new session, including every subagent, takes
-  the next model on a ring sorted by model id, so load and quota spread across
-  the pool instead of piling onto one preferred model. Cooling models are
-  skipped, and a session stays on its model until that model fails; the retry
-  then continues from the next model on the ring. The turn counter is shared
-  across processes and survives restarts. `strategy: "prefer"` restores the
-  older behaviour of always trying the `prefer` list first; see
+- Round-robin by default, health-aware: each new session, including every
+  subagent, takes the next model on a ring where recently successful models
+  come first and models that recently hit their free limit go last (demoted
+  for up to 6 hours, then retried). So load and quota spread across the pool,
+  known-good models are favoured, and dead models are only probed when
+  nothing healthy is available. Cooling models are always skipped, and a
+  session stays on its model until that model fails; the retry then continues
+  from the next model on the ring. The turn counter and the health memory are
+  shared across processes and survive restarts. `strategy: "prefer"` restores
+  the older behaviour of always trying the `prefer` list first; see
   [Selection strategy](#selection-strategy).
 - Session stickiness, 429 `Retry-After` cooldowns persisted across restarts,
   non-recoverable 4xx neither retried nor cooled, all-cooling fails closed.
@@ -122,7 +125,7 @@ global OpenCode config directory (`~/.config/opencode/free-rotate.json`):
 
 | Value | Behaviour |
 | --- | --- |
-| `round-robin` (default) | Every new session takes the next model on a ring sorted by model id. `prefer` and `explore` are ignored. |
+| `round-robin` (default) | Every new session takes the next model on a health-ordered ring: recently successful models first, models with a free-limit failure in the last 6 hours last. `prefer` and `explore` are ignored. |
 | `prefer` | Always try the `prefer` list first, in order. `explore` still applies. |
 
 Any other value falls back to `round-robin`. Under both strategies a session
@@ -179,7 +182,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.3.9'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.4.0'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 

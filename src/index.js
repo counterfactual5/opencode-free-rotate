@@ -470,6 +470,9 @@ const PENDING_OK_TTL_MS = 5 * 60_000 // 成功响应后留一小段窗口，供�
 const STICKY_TTL_MS = 6 * 60 * 60_000
 const ASSIGNED_TTL_MS = 24 * 60 * 60_000
 const STRIPPED_TTL_MS = 6 * 60 * 60_000
+// 最近失败记忆的垫底时效：超过 6 小时的失败不再压底，
+// 让可能已恢复额度的模型回到正常轮询（探测到仍失败会重新垫底）。
+export const FAIL_DEMOTE_MS = 6 * 60 * 60_000
 const MAX_TRACKED_SESSIONS = 2_000
 
 const isObject = (v) => v && typeof v === "object" && !Array.isArray(v)
@@ -647,7 +650,7 @@ export function sweepMemory({ pending, sticky, assigned, stripped, lastModel }, 
 
 // 轮询计数器：跨进程共享，保证多个项目、多个子代理是真正轮流，而不是各算各的。
 // 读→递增→写在目录锁内完成；拿不到锁或读写失败时退回进程内计数，绝不阻塞请求。
-export function nextRoundRobin(file, fallback = { next: () => Math.floor(Math.random() * 1e9) }) {
+export function bumpRoundRobinTurn(file, state, fallback = { next: () => Math.floor(Math.random() * 1e9) }) {
   const lock = `${file}.lock`
   let locked = false
   try {
@@ -657,13 +660,15 @@ export function nextRoundRobin(file, fallback = { next: () => Math.floor(Math.ra
   }
   if (!locked) return fallback.next()
   try {
-    let n = 0
-    try {
-      n = Number(JSON.parse(fs.readFileSync(file, "utf8"))?.n)
-    } catch {}
-    if (!Number.isSafeInteger(n) || n < 0) n = 0
-    writeJsonAtomic(file, { version: 1, n: n + 1 })
-    return n
+    const disk = readRoundRobinState(file)
+    const n = disk.n + 1
+    writeJsonAtomic(file, {
+      version: 1,
+      n,
+      okAt: Object.fromEntries(mergeTimestamps(disk.okAt, state.okAt)),
+      failAt: Object.fromEntries(mergeTimestamps(disk.failAt, state.failAt)),
+    })
+    return disk.n
   } catch {
     return fallback.next()
   } finally {
@@ -671,6 +676,61 @@ export function nextRoundRobin(file, fallback = { next: () => Math.floor(Math.ra
       fs.rmdirSync(lock)
     } catch {}
   }
+}
+
+// 只合并健康记忆，不推进轮询号（失败记录不应消耗会话的轮次）。
+export function persistRoundRobinHealth(file, state, fallback = null) {
+  const lock = `${file}.lock`
+  let locked = false
+  try {
+    locked = acquireDirLock(lock)
+  } catch {
+    locked = false
+  }
+  if (!locked) return fallback
+  try {
+    const disk = readRoundRobinState(file)
+    writeJsonAtomic(file, {
+      version: 1,
+      n: disk.n,
+      okAt: Object.fromEntries(mergeTimestamps(disk.okAt, state.okAt)),
+      failAt: Object.fromEntries(mergeTimestamps(disk.failAt, state.failAt)),
+    })
+    return disk
+  } catch {
+    return fallback
+  } finally {
+    try {
+      fs.rmdirSync(lock)
+    } catch {}
+  }
+}
+
+// 健康记忆：每个模型最近一次成功 / 失败的时间戳。
+// 持久化在轮询文件里，重启不丢；多进程合并时按“更新者时间较新者胜”。
+export function readRoundRobinState(file) {
+  const state = { n: 0, okAt: new Map(), failAt: new Map() }
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"))
+    if (Number.isSafeInteger(raw?.n) && raw.n >= 0) state.n = raw.n
+    for (const [key, map] of [["okAt", state.okAt], ["failAt", state.failAt]]) {
+      const src = isObject(raw?.[key]) ? raw[key] : {}
+      for (const [model, at] of Object.entries(src)) {
+        if (Number.isFinite(at) && at > 0 && typeof model === "string" && model) map.set(model, at)
+      }
+    }
+  } catch {}
+  return state
+}
+
+// 按每个条目的时间戳合并：谁的新就用谁的（多进程各持快照时不互相回退）。
+const mergeTimestamps = (disk, mem) => {
+  const merged = new Map(disk)
+  for (const [model, at] of mem) {
+    const prev = merged.get(model) ?? 0
+    if (at > prev) merged.set(model, at)
+  }
+  return [...merged]
 }
 
 // 只接受 opencode 主目录里的明确零价模型：
@@ -691,21 +751,8 @@ export const isFreeModel = (m, autoModelID, exclude) =>
   m.cost.length > 0 &&
   m.cost.every((c) => c?.input === 0 && c?.output === 0 && c?.cache?.read === 0 && c?.cache?.write === 0)
 
-// 轮询环按模型 id 排序，顺序不随目录返回顺序漂移。
+// 轮询环内组内排序按模型 id，顺序不随目录返回顺序漂移。
 const byId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-
-// 从 prev 在环上的下一个起，找第一个仍可用的模型；不返回 prev 自己。
-// 环必须包含已冷却的模型，否则上一个模型（刚被冷却）无法定位。
-const nextOnRing = (fits, ok, prev) => {
-  if (!prev) return null
-  const ring = [...fits].sort(byId)
-  const at = ring.findIndex((m) => m.id === prev)
-  for (let d = 1; at >= 0 && d < ring.length; d++) {
-    const next = ring[(at + d) % ring.length]
-    if (ok.includes(next)) return next
-  }
-  return null
-}
 
 export default {
   id: "local.free-rotate",
@@ -883,7 +930,34 @@ export default {
     const lastModel = new Map() // sessionID -> { model, at }
     // 拿不到共享计数时的进程内兜底；各进程各算各的，但仍能分散负载。
     let roundRobinLocal = 0
-    const nextTurn = () => nextRoundRobin(roundRobinFile, { next: () => roundRobinLocal++ })
+    const healthOk = new Map()
+    const healthFail = new Map()
+    const noteSuccess = (model, at = Date.now()) => {
+      const prev = healthOk.get(model) ?? 0
+      if (at > prev) healthOk.set(model, at)
+    }
+    const noteFailure = (model, at = Date.now()) => {
+      const prev = healthFail.get(model) ?? 0
+      if (at > prev) healthFail.set(model, at)
+      // 失败立刻落盘：服务重启或额度长期耗尽后，路由仍记得“它最近不行”。
+      // 只持久化健康记忆，不推进轮询号。
+      try {
+        persistRoundRobinHealth(roundRobinFile, { okAt: healthOk, failAt: healthFail })
+      } catch {}
+    }
+    const nextTurn = () => bumpRoundRobinTurn(roundRobinFile, { okAt: healthOk, failAt: healthFail }, { next: () => roundRobinLocal++ })
+    // 初始化：从持久化状态恢复健康记忆，重启后仍然避开最近失败过的模型。
+    {
+      const seeded = readRoundRobinState(roundRobinFile)
+      for (const [m, at] of seeded.okAt) {
+        const prev = healthOk.get(m) ?? 0
+        if (at > prev) healthOk.set(m, at)
+      }
+      for (const [m, at] of seeded.failAt) {
+        const prev = healthFail.get(m) ?? 0
+        if (at > prev) healthFail.set(m, at)
+      }
+    }
     // 上游明确拒绝的请求参数：按 session/kind 记录，后续请求（含重试）先剥离。
     const stripped = new Map() // `${sessionID}:${kind}` -> { params:Set, at }
     const rememberStripped = (key, params) => {
@@ -961,15 +1035,51 @@ export default {
             picked = { model: ok[0], why: first ? "first" : "retry-best" }
           }
         } else {
-          // 轮询：环按模型 id 排序，不随目录返回顺序漂移。
-          ok.sort(byId)
+          // 轮询：环按“健康”排序——最近成功的在前，最近失败过的垫底，
+          // 其余未知档居中；组内按模型 id，顺序不随目录返回顺序漂移。
+          // 垫底有 6 小时时效：更早的失败不再压底，额度可能已恢复。
+          const nowMs = now
+          const group = (m) => {
+            const okAt = healthOk.get(m.id) ?? 0
+            const failAt = healthFail.get(m.id) ?? 0
+            if (failAt > okAt && nowMs - failAt < FAIL_DEMOTE_MS) return 2
+            return okAt > 0 ? 0 : 1
+          }
+          const ring = [...fits].sort((a, b) => {
+            const ga = group(a), gb = group(b)
+            if (ga !== gb) return ga - gb
+            if (ga === 0) {
+              const newer = (healthOk.get(b.id) ?? 0) - (healthOk.get(a.id) ?? 0)
+              if (newer !== 0) return newer
+            }
+            return byId(a, b)
+          })
+          const okSet = new Set(ok)
+          const okRing = ring.filter((m) => okSet.has(m))
           if (first) {
-            const turn = nextTurn()
-            picked = { model: ok[turn % ok.length], why: "first" }
-            log(`ROUND_ROBIN turn=${turn} -> ${picked.model.id}`)
+            // 新会话只在“已知可用 + 未知”里轮；最近失败过的垫底，
+            // 只有它们全都不可用时才会被探到。
+            const healthy = okRing.filter((m) => group(m) !== 2)
+            const list = healthy.length ? healthy : okRing
+            const turnNo = nextTurn()
+            picked = { model: list[turnNo % list.length], why: "first" }
+            log(`ROUND_ROBIN turn=${turnNo} -> ${picked.model.id}`)
           } else {
-            // 重试：从上一个模型在环上的下一个继续，而不是回到开头。
-            picked = { model: nextOnRing(fits, ok, lastModel.get(sessionID)?.model) ?? ok[nextTurn() % ok.length], why: "retry-best" }
+            // 重试：从上一个模型的下一个继续；优先非失败档，实在没有再碰失败档。
+            const prev = lastModel.get(sessionID)?.model
+            const at = ring.findIndex((m) => m.id === prev)
+            let nextHealthy
+            for (let d = 1; at >= 0 && d <= ring.length; d++) {
+              const candidate = ring[(at + d) % ring.length]
+              if (!okSet.has(candidate)) continue
+              if (group(candidate) !== 2) {
+                nextHealthy = candidate
+                break
+              }
+              nextHealthy ??= candidate
+            }
+            const turnNo = nextHealthy ? null : nextTurn()
+            picked = { model: nextHealthy ?? okRing[turnNo % okRing.length], why: "retry-best" }
           }
         }
         lastModel.set(sessionID, { model: picked.model.id, at: now })
@@ -989,6 +1099,8 @@ export default {
 
     const setCooldown = (model, until, reason, requestStartedAt) => {
       const now = Date.now()
+      // 任何冷却都是一次健康信号：失败过的模型在轮询环上垫底。
+      noteFailure(model, now)
       try {
         const update = reason === "model-unavailable"
           ? recordUnavailable(cooldownFile, model, cfg.unavailableCooldownMs, now, requestStartedAt ?? now)
@@ -1175,6 +1287,8 @@ export default {
         }
         const res = event.response
         if (res.ok) {
+          // 成功也是健康信号：最近成功的模型在轮询环上排前。
+          noteSuccess(rec.model)
           try {
             clearUnavailableHistory(cooldownFile, rec.model, rec.at)
           } catch (e) {

@@ -13,7 +13,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "os"
 import path from "node:path"
-import plugin, { nextRoundRobin } from "../src/index.js"
+import plugin, { bumpRoundRobinTurn, FAIL_DEMOTE_MS, persistRoundRobinHealth, readRoundRobinState } from "../src/index.js"
 
 const model = (id, extra = {}) => ({
   id,
@@ -110,7 +110,7 @@ const turn = (env) => {
   }
 }
 
-test("默认即轮询：新会话按 id 顺序轮流，prefer 不参与", async (t) => {
+test("默认即轮询：健康环排序，最近成功的模型开启周期，prefer 不参与", async (t) => {
   const env = isolate(t, { config: { explore: 0, prefer: ["c-free", "a-free", "b-free"] } })
   const live = await env.start()
   const picks = []
@@ -119,7 +119,8 @@ test("默认即轮询：新会话按 id 顺序轮流，prefer 不参与", async 
     picks.push(result.body.model)
     await respond(live.hooks, { sessionID: id })
   }
-  assert.deepEqual(picks, ["a-free", "b-free", "c-free", "a-free"], "round-robin follows id order, not prefer")
+  // 每个成功都会把该模型提到环首，所以周期以最近成功的模型开环。
+  assert.deepEqual(picks, ["a-free", "b-free", "c-free", "c-free"], "round-robin follows the health ring, not prefer")
   assert.equal(turn(env), 4, "each new session consumes exactly one turn")
   await live.dispose?.()
 })
@@ -150,11 +151,11 @@ test("模型被冷却后，重试从环上的下一个继续，而不是回到�
   // b 返回 429，被冷却。
   await respond(live.hooks, { sessionID: "s2", status: 429, body: JSON.stringify({ error: { message: "rate limited" } }) })
   const retry = await request(live.hooks, { sessionID: "s2" })
-  assert.equal(retry.body.model, "c-free", "continue from the next model on the ring")
+  assert.equal(retry.body.model, "a-free", "continue from the failed model's next on the health ring")
   await respond(live.hooks, { sessionID: "s2" })
   await live.dispose?.()
 
-  // 环的末尾回绕：c 冷却后，重试回到 a。
+  // 环的末尾回绕：c 冷却后，健康环上 c 的下一个可用是 b（最近成功优先）。
   const wrap = isolate(t)
   const liveWrap = await wrap.start()
   for (const id of ["w1", "w2"]) {
@@ -165,7 +166,7 @@ test("模型被冷却后，重试从环上的下一个继续，而不是回到�
   assert.equal(onC.body.model, "c-free")
   await respond(liveWrap.hooks, { sessionID: "w3", status: 429, body: "rate limited" })
   const wrapped = await request(liveWrap.hooks, { sessionID: "w3" })
-  assert.equal(wrapped.body.model, "a-free", "the ring wraps around")
+  assert.equal(wrapped.body.model, "b-free", "the ring wraps around via the health order")
   await respond(liveWrap.hooks, { sessionID: "w3" })
   await liveWrap.dispose?.()
 })
@@ -186,8 +187,8 @@ test("冷却中的模型被跳过，不计入轮询结果", async (t) => {
     await respond(live.hooks, { sessionID: id })
   }
   assert.ok(!picks.includes("b-free"), `cooling model must be skipped, got ${picks}`)
-  // 轮询号 2、3、4 对 2 个候选取模：0、1、0。
-  assert.deepEqual(picks, ["a-free", "c-free", "a-free"])
+  // 轮询号 2、3、4；b 失败垫底，c 在 s4 成功后升到环首。
+  assert.deepEqual(picks, ["a-free", "c-free", "c-free"])
   await live.dispose?.()
 })
 
@@ -206,7 +207,8 @@ test("图片请求只在视觉模型组成的环上轮询", async (t) => {
     picks.push(result.body.model)
     await respond(live.hooks, { sessionID: id })
   }
-  assert.deepEqual(picks, ["b-free", "c-free", "b-free"])
+  // i2 的成功把 c 提到环首，i3 仍只在视觉模型里轮。
+  assert.deepEqual(picks, ["b-free", "c-free", "c-free"])
   await live.dispose?.()
 })
 
@@ -220,12 +222,85 @@ test("轮询计数跨插件实例共享，并在重启后续接", async (t) => {
   await respond(first.hooks, { sessionID: "x2" })
   await first.dispose?.()
 
-  // 新实例内存状态是空的：只有持久化计数才能让它接着轮，而不是重新从 a 开始。
+  // 新实例内存状态是空的：健康记忆来自持久化文件，已知可用的模型开启新周期。
   const second = await env.start()
   const c = await request(second.hooks, { sessionID: "x3" })
-  assert.equal(c.body.model, "c-free", "a new plugin instance continues the shared counter")
+  assert.equal(c.body.model, "c-free", "a new plugin instance continues the shared counter (turn 2)")
   await respond(second.hooks, { sessionID: "x3" })
   await second.dispose?.()
+})
+
+test("已知可用优先：成功过的模型开启新周期", async (t) => {
+  const env = isolate(t)
+  fs.mkdirSync(env.stateDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(env.stateDir, RR_FILE),
+    JSON.stringify({ version: 1, n: 0, okAt: { "b-free": Date.now() }, failAt: {} }),
+  )
+  const live = await env.start()
+  const result = await request(live.hooks, { sessionID: "known-good" })
+  assert.equal(result.body.model, "b-free", "on a fresh counter the healthiest model opens the cycle")
+  await respond(live.hooks, { sessionID: "known-good" })
+  await live.dispose?.()
+})
+
+test("失败垫底：最近限额的模型只在其余都不可用时才被探测", async (t) => {
+  const env = isolate(t)
+  fs.mkdirSync(env.stateDir, { recursive: true })
+  const now = Date.now()
+  fs.writeFileSync(
+    path.join(env.stateDir, RR_FILE),
+    JSON.stringify({ version: 1, n: 0, okAt: {}, failAt: { "a-free": now - 60_000 } }),
+  )
+  const live = await env.start()
+  const picks = []
+  for (const id of ["f1", "f2"]) {
+    const result = await request(live.hooks, { sessionID: id })
+    picks.push(result.body.model)
+    await respond(live.hooks, { sessionID: id })
+  }
+  // 已知失败垫底：健康的模型存在时，不碰它。
+  assert.deepEqual(picks, ["b-free", "c-free"])
+
+  // b、c 也进入限额冷却后，失败档才被探测。
+  await request(live.hooks, { sessionID: "cool-b" })
+  await respond(live.hooks, { sessionID: "cool-b", status: 429, body: "rate limited", retryAfter: 600 })
+  await request(live.hooks, { sessionID: "cool-c" })
+  await respond(live.hooks, { sessionID: "cool-c", status: 429, body: "rate limited", retryAfter: 600 })
+
+  const probe = await request(live.hooks, { sessionID: "probe" })
+  assert.equal(probe.body.model, "a-free", "the demoted model is probed only when nothing healthy is available")
+  await respond(live.hooks, { sessionID: "probe" })
+
+  // 探测成功 → 升回已知可用。
+  const promoted = await request(live.hooks, { sessionID: "after-promote" })
+  assert.equal(promoted.body.model, "a-free", "a probed model that succeeds is promoted to the front")
+  await respond(live.hooks, { sessionID: "after-promote" })
+  await live.dispose?.()
+})
+
+test("最新信号获胜：成功晚于失败则重新可用，失败晚于成功则继续垫底", async (t) => {
+  const env = isolate(t)
+  fs.mkdirSync(env.stateDir, { recursive: true })
+  const now = Date.now()
+  fs.writeFileSync(
+    path.join(env.stateDir, RR_FILE),
+    JSON.stringify({
+      version: 1,
+      n: 0,
+      okAt: { "a-free": now - 1_000 },
+      failAt: { "a-free": now - 2_000, "b-free": now - 500 },
+    }),
+  )
+  const live = await env.start()
+  const first = await request(live.hooks, { sessionID: "latest" })
+  // a：成功比失败新 → 可用；b：失败比成功新 → 垫底；c：未知 → 居中。
+  assert.equal(first.body.model, "a-free")
+  await respond(live.hooks, { sessionID: "latest" })
+  const second = await request(live.hooks, { sessionID: "latest2" })
+  assert.equal(second.body.model, "c-free", "the demoted model is skipped, unknown comes next")
+  await respond(live.hooks, { sessionID: "latest2" })
+  await live.dispose?.()
 })
 
 test("计数文件权限 0600，位于 XDG state 目录", async (t) => {
@@ -274,16 +349,25 @@ test("拿不到共享计数（锁被占用）时降级为进程内计数，请�
   await live.dispose?.()
 })
 
-test("nextRoundRobin：顺序递增，损坏归零，锁争用走兜底", (t) => {
+test("轮询状态：turn 递增、损坏归零、健康记忆持久化、锁争用走兜底", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "free-rotate-rr-unit-"))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const file = path.join(root, RR_FILE)
-  assert.equal(nextRoundRobin(file), 0)
-  assert.equal(nextRoundRobin(file), 1)
-  assert.equal(nextRoundRobin(file), 2)
+  const state = { okAt: new Map([["m", 100]]), failAt: new Map([["f", 200]]) }
+
+  assert.equal(bumpRoundRobinTurn(file, state), 0, "first bump consumes turn 0")
+  assert.equal(bumpRoundRobinTurn(file, state), 1)
+  const afterBumps = readRoundRobinState(file)
+  assert.equal(afterBumps.n, 2)
+  assert.equal(afterBumps.okAt.get("m"), 100, "health memory persists through bumps")
+  assert.equal(afterBumps.failAt.get("f"), 200)
 
   fs.writeFileSync(file, "{broken")
-  assert.equal(nextRoundRobin(file), 0)
+  assert.equal(readRoundRobinState(file).n, 0, "corrupt file reads as a fresh counter")
+  assert.equal(bumpRoundRobinTurn(file, state), 0, "the corrupted cycle restarts at turn 0")
+  assert.equal(readRoundRobinState(file).okAt.get("m"), 100, "health memory is rewritten after corruption")
+
+  assert.equal(persistRoundRobinHealth(file, state).n, 1, "health-only persistence does not consume a turn")
 
   fs.mkdirSync(`${file}.lock`)
   t.after(() => {
@@ -291,8 +375,29 @@ test("nextRoundRobin：顺序递增，损坏归零，锁争用走兜底", (t) =>
       fs.rmdirSync(`${file}.lock`)
     } catch {}
   })
-  assert.equal(nextRoundRobin(file, { next: () => 42 }), 42, "falls back when the lock is held")
+  assert.equal(bumpRoundRobinTurn(file, state, { next: () => 42 }), 42, "falls back when the lock is held")
   fs.rmdirSync(`${file}.lock`)
+})
+
+test("失败垫底有时效：超过 6 小时的失败不再压底", async (t) => {
+  const env = isolate(t)
+  fs.mkdirSync(env.stateDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(env.stateDir, RR_FILE),
+    JSON.stringify({ version: 1, n: 0, okAt: {}, failAt: { "a-free": Date.now() - FAIL_DEMOTE_MS - 60_000 } }),
+  )
+  const live = await env.start()
+  const picks = []
+  for (const id of ["t1", "t2"]) {
+    const result = await request(live.hooks, { sessionID: id })
+    picks.push(result.body.model)
+    await respond(live.hooks, { sessionID: id })
+  }
+  // 垫底过期后 a 回到正常轮询（id 序在 b、c 之前）。
+  assert.deepEqual(picks, ["a-free", "b-free"])
+  await respond(live.hooks, { sessionID: "t1" })
+  await respond(live.hooks, { sessionID: "t2" })
+  await live.dispose?.()
 })
 
 test("strategy: prefer 保留旧行为；未知取值回退轮询", async (t) => {
