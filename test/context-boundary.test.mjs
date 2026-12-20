@@ -5,6 +5,15 @@ import os from 'node:os'
 import path from 'node:path'
 import plugin, { countTokens, estimateTokens } from '../src/index.js'
 
+// 文件级兜底：整个测试进程的 XDG 状态都指向临时目录，任何未隔离的写入都绝不触碰真实状态。
+for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) {
+  const dir = path.join(os.tmpdir(), "free-rotate-context-boundary-fileguard", key.toLowerCase())
+  fs.mkdirSync(dir, { recursive: true })
+  process.env[key] = dir
+}
+process.env.HOME = path.join(os.tmpdir(), "free-rotate-context-boundary-fileguard", "home")
+fs.mkdirSync(process.env.HOME, { recursive: true })
+
 test('estimates structured calls and results once, including nested arguments', () => {
   const calls = [{ id: 'call_1', type: 'function', function: { name: 'execute', arguments: JSON.stringify({ command: 'x'.repeat(4000) }) } }]
   assert.equal(estimateTokens([{ role: 'assistant', content: null, tool_calls: calls }]), countTokens(JSON.stringify(calls)))

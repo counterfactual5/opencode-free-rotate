@@ -146,18 +146,21 @@ const variantEffort = (settings, chosen) =>
 // - Responses：reasoning.effort
 // 其余变体 settings（reasoningSummary、include 等）一律不拷贝：它们是 provider 选项名，
 // 不是线上字段，拷进请求体会被上游或协议直接拒绝。
-const remapEffort = (body, value) => {
+const remapEffort = (body, value, rejected = new Set()) => {
   let touched = false
   for (const k of EFFORT_KEYS) {
-    if (typeof body[k] === "string") {
-      body[k] = value
+    // A parameter this model already rejected must stay absent: remapping must
+    // never silently reintroduce it on the next request.
+    if (rejected.has(k) || typeof body[k] !== "string") continue
+    body[k] = value
+    touched = true
+  }
+  if (!rejected.has("reasoning") && !rejected.has("reasoning.effort")) {
+    const reasoning = body.reasoning
+    if (reasoning && typeof reasoning === "object" && !Array.isArray(reasoning) && typeof reasoning.effort === "string") {
+      reasoning.effort = value
       touched = true
     }
-  }
-  const reasoning = body.reasoning
-  if (reasoning && typeof reasoning === "object" && !Array.isArray(reasoning) && typeof reasoning.effort === "string") {
-    reasoning.effort = value
-    touched = true
   }
   return touched
 }
@@ -467,6 +470,7 @@ const ROUND_ROBIN_FILE = "free-rotate.round-robin.json"
 const LOG_MAX_BYTES = 1024 * 1024
 const COOLDOWN_REFRESH_MS = 5_000
 const MAX_COOLDOWN_ENTRIES = 200
+const MAX_HEALTH_ENTRIES = 200
 const PENDING_TTL_MS = 60 * 60_000 // 超过 1 小时仍无响应的请求视为已死
 const PENDING_OK_TTL_MS = 5 * 60_000 // 成功响应后留一小段窗口，供流内错误触发 retry 冷却
 const STICKY_TTL_MS = 6 * 60 * 60_000
@@ -680,8 +684,19 @@ export function bumpRoundRobinTurn(file, state, fallback = { next: () => Math.fl
   }
 }
 
+// 每个健康表最多保留 200 个模型；超出时留下时间戳最新的，避免废弃模型无限增长。
+const capTimestamps = (map) => {
+  if (map.size <= MAX_HEALTH_ENTRIES) return map
+  const keep = [...map].sort((a, b) => b[1] - a[1]).slice(0, MAX_HEALTH_ENTRIES)
+  map.clear()
+  for (const [model, at] of keep) map.set(model, at)
+  return map
+}
+
 // 只合并健康记忆，不推进轮询号（失败记录不应消耗会话的轮次）。
-export function persistRoundRobinHealth(file, state, fallback = null) {
+// drop 是本次已从目录里剔除的模型 id；合并时必须同时从磁盘快照里排除，
+// 否则 prune 后下一次写入又会把幽灵条目带回来。
+export function persistRoundRobinHealth(file, state, fallback = null, drop = null) {
   const lock = `${file}.lock`
   let locked = false
   try {
@@ -692,11 +707,12 @@ export function persistRoundRobinHealth(file, state, fallback = null) {
   if (!locked) return fallback
   try {
     const disk = readRoundRobinState(file)
+    const merge = (key) => mergeTimestamps(disk[key], state[key]).filter(([model]) => !drop?.has(model))
     writeJsonAtomic(file, {
       version: 1,
       n: disk.n,
-      okAt: Object.fromEntries(mergeTimestamps(disk.okAt, state.okAt)),
-      failAt: Object.fromEntries(mergeTimestamps(disk.failAt, state.failAt)),
+      okAt: Object.fromEntries(merge("okAt")),
+      failAt: Object.fromEntries(merge("failAt")),
     })
     return disk
   } catch {
@@ -720,6 +736,7 @@ export function readRoundRobinState(file) {
       for (const [model, at] of Object.entries(src)) {
         if (Number.isFinite(at) && at > 0 && typeof model === "string" && model) map.set(model, at)
       }
+      capTimestamps(map)
     }
   } catch {}
   return state
@@ -732,7 +749,7 @@ const mergeTimestamps = (disk, mem) => {
     const prev = merged.get(model) ?? 0
     if (at > prev) merged.set(model, at)
   }
-  return [...merged]
+  return [...capTimestamps(merged)]
 }
 
 // 只接受 opencode 主目录里的明确零价模型：
@@ -915,6 +932,8 @@ export default {
           }),
         }))
       catalogAt = Date.now()
+      // 非空目录才裁剪：目录拉取失败/为空时保留健康记忆，不能把未知状态当幽灵清掉。
+      if (catalog.length) pruneHealth(catalog)
       log(`CATALOG free=${catalog.length} [${catalog.map((m) => m.id).join(",")}]`)
       return catalog
     }
@@ -932,6 +951,28 @@ export default {
     // 冷却从独立文件恢复；多进程共享该文件，每次写入前重新读取并合并。
     const cooldown = readCooldowns(cooldownFile)
     let cooldownAt = Date.now()
+    const healthOk = new Map()
+    const healthFail = new Map()
+    let healthDirty = false
+    const prunedModels = new Set()
+    const mergeHealth = (disk) => {
+      if (!disk) return
+      for (const [model, at] of disk.okAt) if ((healthOk.get(model) ?? 0) < at) healthOk.set(model, at)
+      for (const [model, at] of disk.failAt) if ((healthFail.get(model) ?? 0) < at) healthFail.set(model, at)
+      for (const model of prunedModels) {
+        healthOk.delete(model)
+        healthFail.delete(model)
+      }
+      capTimestamps(healthOk)
+      capTimestamps(healthFail)
+    }
+    const flushHealth = (drop = null) => {
+      // 合并写盘失败（锁争用/文件损坏）时保留 dirty，下一次刷新再试；永不抛错。
+      try {
+        const disk = persistRoundRobinHealth(roundRobinFile, { okAt: healthOk, failAt: healthFail }, null, drop)
+        if (disk) healthDirty = false
+      } catch {}
+    }
     const refreshCooldowns = (now) => {
       if (now - cooldownAt < COOLDOWN_REFRESH_MS) return
       cooldownAt = now
@@ -940,6 +981,14 @@ export default {
         if (!cur || cur.until < rec.until) cooldown.set(model, rec)
       }
       for (const [model, rec] of cooldown) if (!(rec?.until > now)) cooldown.delete(model)
+      // 同一 5s 闸门内双向同步健康记忆：别的进程写入的失败/成功在本进程生效；
+      // 本进程记录的成功（之前只在轮次推进时才落盘）也在这时刷盘。
+      let disk = null
+      try {
+        disk = readRoundRobinState(roundRobinFile)
+      } catch {}
+      mergeHealth(disk)
+      if (healthDirty) flushHealth(prunedModels.size ? prunedModels : null)
     }
     const sticky = new Map() // sessionID -> { model, at }（仅路由粘性）
     const pending = new Map() // `${sessionID}:${kind}` -> [{ model, reqId, done, ok, at }]
@@ -949,44 +998,61 @@ export default {
     const lastModel = new Map() // sessionID -> { model, at }
     // 拿不到共享计数时的进程内兜底；各进程各算各的，但仍能分散负载。
     let roundRobinLocal = 0
-    const healthOk = new Map()
-    const healthFail = new Map()
     const noteSuccess = (model, at = Date.now()) => {
       const prev = healthOk.get(model) ?? 0
       if (at > prev) healthOk.set(model, at)
+      capTimestamps(healthOk)
+      healthDirty = true
     }
-    const noteFailure = (model, at = Date.now()) => {
+    const noteFailure = (model, at = Date.now(), reason) => {
+      // 只有明确的持续性问题才压底 6 小时；普通 429/5xx/超时只冷却，不改健康环。
+      if (reason !== "FreeUsageLimit" && reason !== "model-unavailable") return
       const prev = healthFail.get(model) ?? 0
       if (at > prev) healthFail.set(model, at)
+      capTimestamps(healthFail)
       // 失败立刻落盘：服务重启或额度长期耗尽后，路由仍记得“它最近不行”。
       // 只持久化健康记忆，不推进轮询号。
-      try {
-        persistRoundRobinHealth(roundRobinFile, { okAt: healthOk, failAt: healthFail })
-      } catch {}
+      healthDirty = true
+      flushHealth(prunedModels.size ? prunedModels : null)
     }
     const nextTurn = () => bumpRoundRobinTurn(roundRobinFile, { okAt: healthOk, failAt: healthFail }, { next: () => roundRobinLocal++ })
     // 初始化：从持久化状态恢复健康记忆，重启后仍然避开最近失败过的模型。
-    {
-      const seeded = readRoundRobinState(roundRobinFile)
-      for (const [m, at] of seeded.okAt) {
-        const prev = healthOk.get(m) ?? 0
-        if (at > prev) healthOk.set(m, at)
+    try {
+      mergeHealth(readRoundRobinState(roundRobinFile))
+    } catch {}
+    // 目录里已经不存在（或超过上限被裁掉）的模型不再参与健康排序；剔除后的
+    // 状态必须立刻落盘，避免下一次 bump 又把磁盘上的旧条目合并回来。
+    const pruneHealth = (models) => {
+      if (!Array.isArray(models) || !models.length) return
+      const ids = new Set(models.map((m) => m?.id))
+      let removed = false
+      for (const map of [healthOk, healthFail]) {
+        for (const model of [...map.keys()]) {
+          if (ids.has(model)) continue
+          map.delete(model)
+          prunedModels.add(model)
+          removed = true
+        }
       }
-      for (const [m, at] of seeded.failAt) {
-        const prev = healthFail.get(m) ?? 0
-        if (at > prev) healthFail.set(m, at)
+      if (removed) {
+        healthDirty = true
+        flushHealth(prunedModels)
       }
     }
-    // 上游明确拒绝的请求参数：按 session/kind 记录，后续请求（含重试）先剥离。
-    const stripped = new Map() // `${sessionID}:${kind}` -> { params:Set, at }
-    const rememberStripped = (key, params) => {
+    // 上游明确拒绝的请求参数：按 session/kind + model 记录，只有同一个模型
+    // 才剥离自己的参数；换模型不会丢掉别的模型的请求字段。
+    const stripped = new Map() // `${sessionID}:${kind}` -> { models: Map<model, Set>, at }
+    const rememberStripped = (key, params, model) => {
       const names = (params ?? []).filter((name) => typeof name === "string" && name)
-      if (!names.length) return
-      const rec = stripped.get(key) ?? { params: new Set(), at: Date.now() }
-      for (const name of names) rec.params.add(name)
+      if (!names.length || typeof model !== "string" || !model) return
+      const rec = stripped.get(key) ?? { models: new Map(), at: Date.now() }
+      const set = rec.models.get(model) ?? new Set()
+      for (const name of names) set.add(name)
+      rec.models.set(model, set)
       rec.at = Date.now()
       stripped.set(key, rec)
     }
+    const rejectedFor = (key, model) => stripped.get(key)?.models.get(model) ?? null
 
     const pendingKey = (sessionID, kind) => `${sessionID}:${kind ?? "primary"}`
     const eventRequestID = (event) => {
@@ -1009,7 +1075,9 @@ export default {
       if (!list?.length) return { rec: null, ambiguous: false }
       const id = eventRequestID(event)
       if (id) {
-        const rec = list.find((r) => r.reqId === id && !r.done)
+        // 成功头之后保留的 ok 记录只供 retry 归因；响应失败不能命中它们，
+        // 否则会把后来请求的失败算到已成功的模型上。
+        const rec = list.find((r) => r.reqId === id && !r.done && (includeOk || !r.ok))
         return { rec: rec ?? null, ambiguous: false }
       }
       const live = list.filter((r) => !r.done && (includeOk || !r.ok))
@@ -1027,21 +1095,55 @@ export default {
       return true
     }
 
-    const pick = (models, sessionID, hasImage, need) => {
+    const pick = (models, sessionID, hasImage, need, kind) => {
       const now = Date.now()
+      const isTitle = kind === "title"
       const rank = (m) => {
         const i = cfg.prefer.indexOf(m.id)
         return i === -1 ? cfg.prefer.length : i
+      }
+      // 轮询：环按“健康”排序——最近成功的在前，最近失败过的垫底，
+      // 其余未知档居中；组内按模型 id，顺序不随目录返回顺序漂移。
+      // 垫底有 6 小时时效：更早的失败不再压底，额度可能已恢复。
+      const group = (m) => {
+        const okAt = healthOk.get(m.id) ?? 0
+        const failAt = healthFail.get(m.id) ?? 0
+        if (failAt > okAt && now - failAt < FAIL_DEMOTE_MS) return 2
+        return okAt > 0 ? 0 : 1
       }
       const fits = models.filter((m) => eligible(m, hasImage, need))
       const ok = fits.filter((m) => !(cooldown.get(m.id)?.until > now))
       if (ok.length) {
         const stick = sticky.get(sessionID)?.model
-        const cur = ok.find((m) => m.id === stick)
+        // 刚因持续失败被垫底的模型不再享有粘性，交给正常选择重新钉一个健康模型。
+        const cur = ok.find((m) => m.id === stick && group(m) !== 2)
         if (cur) {
-          sticky.set(sessionID, { model: cur.id, at: now })
-          lastModel.set(sessionID, { model: cur.id, at: now })
+          if (!isTitle) {
+            sticky.set(sessionID, { model: cur.id, at: now })
+            assigned.set(sessionID, now)
+            lastModel.set(sessionID, { model: cur.id, at: now })
+          }
           return { ...cur, why: "sticky" }
+        }
+        const ring = [...fits].sort((a, b) => {
+          const ga = group(a), gb = group(b)
+          if (ga !== gb) return ga - gb
+          if (ga === 0) {
+            const newer = (healthOk.get(b.id) ?? 0) - (healthOk.get(a.id) ?? 0)
+            if (newer !== 0) return newer
+          }
+          return byId(a, b)
+        })
+        const okSet = new Set(ok)
+        const okRing = ring.filter((m) => okSet.has(m))
+        const healthy = okRing.filter((m) => group(m) !== 2)
+        const healthyList = healthy.length ? healthy : okRing
+        // 标题请求是后台附属请求：沿用可用粘性，否则直接取健康环首；
+        // 既不消耗轮询号，也不改写粘性/分配/lastModel。
+        // prefer 策略下标题也尊重偏好顺序；轮询策略取健康环首。
+        if (isTitle) {
+          const head = cfg.strategy === "prefer" ? [...ok].sort((a, b) => rank(a) - rank(b))[0] : healthyList[0]
+          return { ...head, why: "title" }
         }
         const first = !assigned.has(sessionID)
         assigned.set(sessionID, now)
@@ -1053,52 +1155,34 @@ export default {
           } else {
             picked = { model: ok[0], why: first ? "first" : "retry-best" }
           }
+        } else if (first) {
+          // 新会话只在“已知可用 + 未知”里轮；最近失败过的垫底，
+          // 只有它们全都不可用时才会被探到。
+          const turnNo = nextTurn()
+          picked = { model: healthyList[turnNo % healthyList.length], why: "first" }
+          log(`ROUND_ROBIN turn=${turnNo} -> ${picked.model.id}`)
         } else {
-          // 轮询：环按“健康”排序——最近成功的在前，最近失败过的垫底，
-          // 其余未知档居中；组内按模型 id，顺序不随目录返回顺序漂移。
-          // 垫底有 6 小时时效：更早的失败不再压底，额度可能已恢复。
-          const nowMs = now
-          const group = (m) => {
-            const okAt = healthOk.get(m.id) ?? 0
-            const failAt = healthFail.get(m.id) ?? 0
-            if (failAt > okAt && nowMs - failAt < FAIL_DEMOTE_MS) return 2
-            return okAt > 0 ? 0 : 1
+          // 重试：从上一个模型的下一个继续；优先非失败档，实在没有再碰失败档。
+          const prev = lastModel.get(sessionID)?.model
+          const at = ring.findIndex((m) => m.id === prev)
+          let nextHealthy
+          // d < ring.length：绕完整圈会回到 prev 自己，必须排除。
+          for (let d = 1; at >= 0 && d < ring.length; d++) {
+            const candidate = ring[(at + d) % ring.length]
+            if (!okSet.has(candidate)) continue
+            if (group(candidate) !== 2) {
+              nextHealthy = candidate
+              break
+            }
+            nextHealthy ??= candidate
           }
-          const ring = [...fits].sort((a, b) => {
-            const ga = group(a), gb = group(b)
-            if (ga !== gb) return ga - gb
-            if (ga === 0) {
-              const newer = (healthOk.get(b.id) ?? 0) - (healthOk.get(a.id) ?? 0)
-              if (newer !== 0) return newer
-            }
-            return byId(a, b)
-          })
-          const okSet = new Set(ok)
-          const okRing = ring.filter((m) => okSet.has(m))
-          if (first) {
-            // 新会话只在“已知可用 + 未知”里轮；最近失败过的垫底，
-            // 只有它们全都不可用时才会被探到。
-            const healthy = okRing.filter((m) => group(m) !== 2)
-            const list = healthy.length ? healthy : okRing
+          if (!nextHealthy) {
+            // 兜底也不能回到刚失败的模型：先找别的候选，只有别无选择才用它。
+            const others = okRing.filter((m) => m.id !== prev)
             const turnNo = nextTurn()
-            picked = { model: list[turnNo % list.length], why: "first" }
-            log(`ROUND_ROBIN turn=${turnNo} -> ${picked.model.id}`)
+            picked = { model: (others.length ? others : okRing)[turnNo % (others.length || okRing.length)], why: "retry-best" }
           } else {
-            // 重试：从上一个模型的下一个继续；优先非失败档，实在没有再碰失败档。
-            const prev = lastModel.get(sessionID)?.model
-            const at = ring.findIndex((m) => m.id === prev)
-            let nextHealthy
-            for (let d = 1; at >= 0 && d <= ring.length; d++) {
-              const candidate = ring[(at + d) % ring.length]
-              if (!okSet.has(candidate)) continue
-              if (group(candidate) !== 2) {
-                nextHealthy = candidate
-                break
-              }
-              nextHealthy ??= candidate
-            }
-            const turnNo = nextHealthy ? null : nextTurn()
-            picked = { model: nextHealthy ?? okRing[turnNo % okRing.length], why: "retry-best" }
+            picked = { model: nextHealthy, why: "retry-best" }
           }
         }
         lastModel.set(sessionID, { model: picked.model.id, at: now })
@@ -1111,20 +1195,28 @@ export default {
         .filter((m) => !(cooldown.get(m.id)?.until > now))
         .filter((m) => (!hasImage || m.vision) && Number(m.context) > 0)
         .sort((a, b) => (b.context ?? 0) - (a.context ?? 0))
-      if (overflow.length) return { ...overflow[0], why: "overflow", overflow: true }
+      if (overflow.length) {
+        // 溢出尝试也是一次真实分配：后续失败必须能从它继续，而不是重新开一轮。
+        if (!isTitle) {
+          assigned.set(sessionID, now)
+          lastModel.set(sessionID, { model: overflow[0].id, at: now })
+        }
+        return { ...overflow[0], why: "overflow", overflow: true }
+      }
       // Empty pool or every candidate cooling: fail closed and leave the virtual model untouched.
       return null
     }
 
     const setCooldown = (model, until, reason, requestStartedAt) => {
       const now = Date.now()
-      // 任何冷却都是一次健康信号：失败过的模型在轮询环上垫底。
-      noteFailure(model, now)
+      // 只有明确的持续性失败才在健康环上垫底 6 小时。
+      noteFailure(model, now, reason)
+      until = Number.isFinite(until) ? Math.min(until, now + MAX_UNAVAILABLE_MS) : now + cfg.shortCooldownMs
       try {
         const update = reason === "model-unavailable"
           ? recordUnavailable(cooldownFile, model, cfg.unavailableCooldownMs, now, requestStartedAt ?? now)
           : { cooldowns: writeCooldown(cooldownFile, model, until, reason, now) }
-        if (reason === "model-unavailable") until = update.result
+        if (reason === "model-unavailable") until = Math.min(update.result, now + MAX_UNAVAILABLE_MS)
         for (const [m, rec] of update.cooldowns) {
           const cur = cooldown.get(m)
           if (!cur || cur.until < rec.until) cooldown.set(m, rec)
@@ -1167,21 +1259,6 @@ export default {
         const req = event.request
         const now = Date.now()
         const key = pendingKey(event.sessionID, event.kind)
-        // 上游曾拒绝的参数在这里先剥离，重试请求才不会带着同一个坏参数。
-        const strip = stripped.get(key)
-        if (strip) {
-          const removed = []
-          for (const name of strip.params) {
-            if (Object.prototype.hasOwnProperty.call(body, name)) {
-              delete body[name]
-              removed.push(name)
-            }
-          }
-          if (removed.length) {
-            strip.at = now
-            log(`REQ_STRIP ${removed.join(",")}`)
-          }
-        }
         refreshCooldowns(now)
         sweepMemory({ pending, sticky, assigned, stripped, lastModel }, now)
         const isResponses = Array.isArray(body.input) || typeof body.input === "string" || typeof body.previous_response_id === "string"
@@ -1205,7 +1282,7 @@ export default {
           return
         }
         const models = await getFreeModels()
-        const choice = pick(models, event.sessionID, hasImage, need)
+        const choice = pick(models, event.sessionID, hasImage, need, event.kind)
         if (!choice) {
           // 失败关闭，但不再静默：原请求体不改写（虚拟模型名不会落到任何真实模型），
           // 由插件合成一条明确的错误直接短路。详见 noFreeModelMessage。
@@ -1226,6 +1303,24 @@ export default {
           log(`OVERFLOW need=${need} -> ${choice.id} (window=${choice.context}); rely on host compaction and one retry`)
         }
 
+        // 只剥离“本次选中的模型”曾拒绝的参数：同一 session/kind 换模型时，
+        // 别的模型的请求字段必须原样保留。必须在选模型之后做。
+        const rejected = rejectedFor(key, choice.id)
+        if (rejected?.size) {
+          const removed = []
+          for (const name of rejected) {
+            if (Object.prototype.hasOwnProperty.call(body, name)) {
+              delete body[name]
+              removed.push(name)
+            }
+          }
+          if (removed.length) {
+            const rec = stripped.get(key)
+            if (rec) rec.at = now
+            log(`REQ_STRIP ${removed.join(",")} model=${choice.id}`)
+          }
+        }
+
         // 只对显式选择的非 default 变体做映射，且只改写请求体里已有的 effort 槽位。
         // default 是虚拟别名的人造变体：宿主机已按别名构建好请求体，这里不能动。
         // 实测两次事故（2026-12-10）：
@@ -1244,7 +1339,7 @@ export default {
               const hit = targetVariants.find((v) => (v?.id ?? v) === chosen)
               const settings = hit?.settings && typeof hit.settings === "object" ? hit.settings : {}
               const effort = variantEffort(settings, chosen)
-              if (effort && remapEffort(body, effort)) {
+              if (effort && remapEffort(body, effort, rejected ?? new Set())) {
                 log(`VARIANT remap ${requestedVariant} -> ${chosen} (${effort}) for ${choice.id}`)
               }
             }
@@ -1276,7 +1371,8 @@ export default {
           at: Date.now(),
         })
         pending.set(key, list)
-        sticky.set(event.sessionID, { model: choice.id, at: Date.now() })
+        // 标题请求不 pin：它不能改变后续主请求的粘性或轮询位置。
+        if (event.kind !== "title") sticky.set(event.sessionID, { model: choice.id, at: Date.now() })
         log(`REQ kind=${event.kind} img=${hasImage} need=${need} -> ${choice.id} (${choice.why})`)
       },
       { providerID: "opencode" },
@@ -1324,7 +1420,9 @@ export default {
         rec.done = true
         removePending(key, rec)
         let message = ""
-        if (res.status === 429 || res.status === 400 || res.status === 410) {
+        // 额度耗尽的文本可能落在任何非 2xx 状态上（实测 400/403/429 都有）；
+        // 2xx 的流式响应绝不 clone，避免阻塞或无界缓冲。
+        if (!res.ok) {
           try {
             message = await res.clone().text()
           } catch {}
@@ -1335,8 +1433,9 @@ export default {
         // 一律按免费额度耗尽处理：冷却、垫底、轮换。
         const freeLimit = /FreeUsageLimit|Free usage limit/i.test(message)
         if (res.status === 429 || freeLimit) {
-          const until = retryAfter ?? (freeLimit ? nextUtcMidnight() : Date.now() + cfg.shortCooldownMs)
-          setCooldown(rec.model, until, freeLimit ? "FreeUsageLimit" : "http-429")
+          // 普通 429 用配置里的限流冷却（与 retry hook 一致），理由统一为 rate-limit。
+          const until = retryAfter ?? (freeLimit ? nextUtcMidnight() : Date.now() + cfg.freeLimitCooldownMs)
+          setCooldown(rec.model, until, freeLimit ? "FreeUsageLimit" : "rate-limit")
         } else if ((res.status === 400 || res.status === 410) && classifyProviderError(message) === "model-unavailable") {
           // 上游明确该模型不可用/已下线（400 unavailable、410 deprecated）：隔离一段时间，
           // 并保留归因给 retry，以便有限重试到下一个免费模型；普通 400 不冷却也不重试。
@@ -1350,7 +1449,7 @@ export default {
         } else if (res.status === 400 && unsupportedParams.length) {
           // 上游拒绝某个请求参数（例如 reasoningEffort）：模型本身可用，不冷却。
           // 记录待剥离参数并保留归因记录，让下一次重试的请求钩子删掉它们。
-          rememberStripped(key, unsupportedParams)
+          rememberStripped(key, unsupportedParams, rec.model)
           rec.done = false
           rec.ok = true
           rec.unsupported = true
@@ -1366,6 +1465,9 @@ export default {
           if (sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
         } else if (res.status >= 500) {
           setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `http-${res.status}`)
+        } else if (res.status === 408) {
+          // 请求超时：短冷却，与 retry hook 的 408 处理完全一致。
+          setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, "request-timeout")
         } else {
           // 4xx 客户端错误（如格式不兼容该模型）：清除 sticky 换下一个模型尝试，但不加入长期冷却。
           log(`RESPONSE_CLIENT_ERROR status=${res.status} model=${rec.model}; clearing sticky to try next model`)
@@ -1391,10 +1493,16 @@ export default {
         }
         const key = pendingKey(event.sessionID, event.kind)
         const { rec, ambiguous } = findPending(event, key, { includeOk: true })
-        if (!rec && ambiguous) pending.delete(key)
+        if (!rec && ambiguous) {
+          // 与响应钩子的 ambiguous 分支一致：只清掉已完成的记录，仍在途的请求
+          // 必须保留，否则后续带 id 的响应再也归不到任何模型。
+          const live = (pending.get(key) ?? []).filter((r) => !r.done)
+          if (live.length) pending.set(key, live)
+          else pending.delete(key)
+        }
         const unsupportedParams = status === 400 ? parseUnsupportedParams(e.message) : []
         const unsupported = status === 400 && !!rec && (unsupportedParams.length > 0 || !!rec.unsupported)
-        if (unsupported) rememberStripped(key, unsupportedParams.length ? unsupportedParams : rec.stripParams ?? [])
+        if (unsupported) rememberStripped(key, unsupportedParams.length ? unsupportedParams : rec.stripParams ?? [], rec?.model)
         // 响应钩子可能已将可归因的模型标为不可用并冷却；retry 先于响应到达时，
         // 仅凭通用错误文本无法判定，这里再读取响应钩子已记录的不可用标记。
         const unavailable = (status === 400 || status === 410) && !!rec && (classifyProviderError(e.message) === "model-unavailable" || rec?.unavailable)
@@ -1402,14 +1510,16 @@ export default {
         // 400 + "Free usage limit reached" 与 429 同属额度耗尽（不依赖 rec：
         // 响应钩子可能已先消费掉归因记录，这里仍要允许重试并轮换）。
         const freeLimit = /FreeUsageLimit|Free usage limit/i.test(String(e.message ?? ""))
-        if (rec && !rec.done) {
+        // 通用 400 什么都不能证明：把归因留给 http.response，由它读取响应体判断。
+        const generic400 = status === 400 && !unavailable && !freeLimit && !overflow && !unsupported
+        if (rec && !rec.done && !generic400) {
           rec.done = true
           removePending(key, rec)
           if (status === 429 || freeLimit) {
             const until = errorRetryAfter(e) ?? (freeLimit ? nextUtcMidnight() : Date.now() + cfg.freeLimitCooldownMs)
             setCooldown(rec.model, until, freeLimit ? "FreeUsageLimit" : "rate-limit")
           } else if (status >= 500) {
-            setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `retry-${e.type ?? status}`)
+            setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `http-${status}`)
           } else if (unavailable && !rec.unavailable) {
             setCooldown(rec.model, Date.now() + cfg.unavailableCooldownMs, "model-unavailable", rec.at)
           }
@@ -1422,15 +1532,16 @@ export default {
         }
         // 只有粘性仍指向失败模型时才清除；不支持的参数会在下一次请求里被剥离，
         // 模型本身可用，因此保留粘性继续重试同一模型。
-        if (!unsupported && rec && sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
+        if (!unsupported && !generic400 && rec && sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
         // 429/5xx 可重试；408 给一次重试但同 attempt 不再无限重试（上游自身有上限）；
         // 不可恢复 4xx（400/404/422/401/403）不盲目轮换，但 unsupported-parameter
-        // 可以通过剥离参数做一次有界重试。
+        // 可以剥离参数做最多三次有界重试。
         const typeRetryable = /rate-limit|quota|internal|transport|timeout|overloaded|unavailable/i.test(e.type ?? "")
         const retryable = status === 429 || freeLimit || status >= 500 || (status < 400 && typeRetryable)
         const status408 = status === 408
-        const bounded = Number.isInteger(event.attempt) && event.attempt <= Math.max(1, catalog?.length ?? 0)
-        const unsupportedRetry = unsupported && (Number.isInteger(event.attempt) ? bounded : true)
+        // attempt 缺失或非整数时保持既有行为（只给一次机会，不因目录大小变化而卡死）。
+        const boundedUnsupported = Number.isInteger(event.attempt) && event.attempt <= 3
+        const unsupportedRetry = unsupported && (Number.isInteger(event.attempt) ? boundedUnsupported : true)
         log(`RETRY attempt=${event.attempt} model=${rec?.model ?? "?"} type=${e.type} status=${e.status ?? "-"}${status408 ? " (408 single retry)" : ""}${freeLimit ? " (free-limit)" : ""}${unsupported ? " (unsupported-param)" : ""}${ambiguous ? " (ambiguous)" : ""}`)
         if (status408) {
           // 408 只重试一次：给短冷却既避免无限重试，又不会把模型长期逐出池子。

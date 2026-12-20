@@ -13,6 +13,15 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 const pluginPath = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "index.js")).href
 const { default: plugin, isFreeModel, redactSecrets, resolveXdg } = await import(pluginPath)
 
+// 文件级兜底：整个测试进程的 XDG 状态都指向临时目录，任何未隔离的写入都绝不触碰真实状态。
+for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) {
+  const dir = path.join(os.tmpdir(), "free-rotate-registration-fileguard", key.toLowerCase())
+  fs.mkdirSync(dir, { recursive: true })
+  process.env[key] = dir
+}
+process.env.HOME = path.join(os.tmpdir(), "free-rotate-registration-fileguard", "home")
+fs.mkdirSync(process.env.HOME, { recursive: true })
+
 const NULL_COST = () => [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
 const model = (id, extra = {}) => ({
   id,

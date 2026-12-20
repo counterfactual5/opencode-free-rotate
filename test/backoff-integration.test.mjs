@@ -5,6 +5,15 @@ import os from 'node:os'
 import path from 'node:path'
 import plugin from '../src/index.js'
 
+// 文件级兜底：整个测试进程的 XDG 状态都指向临时目录，任何未隔离的写入都绝不触碰真实状态。
+for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) {
+  const dir = path.join(os.tmpdir(), "free-rotate-backoff-int-fileguard", key.toLowerCase())
+  fs.mkdirSync(dir, { recursive: true })
+  process.env[key] = dir
+}
+process.env.HOME = path.join(os.tmpdir(), "free-rotate-backoff-int-fileguard", "home")
+fs.mkdirSync(process.env.HOME, { recursive: true })
+
 test('mock hook lifecycle: unavailable, concurrent responses, restart, retry and success reset', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rotate-hook-integration-'))
   const oldEnv = { HOME: process.env.HOME, XDG_STATE_HOME: process.env.XDG_STATE_HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME }

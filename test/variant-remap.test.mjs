@@ -12,6 +12,15 @@ import os from "node:os"
 import path from "node:path"
 import plugin, { parseUnsupportedParams, readCooldowns } from "../src/index.js"
 
+// 文件级兜底：整个测试进程的 XDG 状态都指向临时目录，任何未隔离的写入都绝不触碰真实状态。
+for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) {
+  const dir = path.join(os.tmpdir(), "free-rotate-variant-fileguard", key.toLowerCase())
+  fs.mkdirSync(dir, { recursive: true })
+  process.env[key] = dir
+}
+process.env.HOME = path.join(os.tmpdir(), "free-rotate-variant-fileguard", "home")
+fs.mkdirSync(process.env.HOME, { recursive: true })
+
 const model = (id, extra = {}) => ({
   id,
   providerID: "opencode",
@@ -354,5 +363,72 @@ test("变体映射：请求体没有 effort 槽位时不注入", async (t) => {
   assert.equal(Object.hasOwn(result.body, "reasoning_effort"), false)
   assert.equal(Object.hasOwn(result.body, "reasoning"), false)
   await respond(live.hooks, { sessionID: "no-slot" })
+  await live.dispose?.()
+})
+
+// ---- S11：unsupported-parameter 重试上限固定为 attempt <= 3 ----
+test("unsupported parameter 有界重试最多三次，与目录大小无关", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["nemotron"] },
+    models: [model("nemotron")], // 目录只有一个模型：旧的按 catalog.length 计数会在 attempt=2 就拒绝
+  })
+  const live = await env.start()
+  const message = "Validation: Unsupported parameter(s): `reasoningEffort`"
+  for (const [sessionID, attempt, expected] of [["bound-2", 2, true], ["bound-4", 4, false]]) {
+    await request(live.hooks, {
+      sessionID,
+      body: { model: "free-rotate", messages: [{ role: "user", content: "hello" }], reasoningEffort: "high" },
+    })
+    await respond(live.hooks, { sessionID, status: 400, body: JSON.stringify({ error: { message } }) })
+    const event = await retry(live.hooks, { sessionID, attempt, message })
+    if (expected) assert.deepEqual(event.decision, { retry: true, delay: 300 }, `attempt ${attempt} is within the bound`)
+    else assert.notEqual(event.decision?.retry, true, `attempt ${attempt} exceeds the bound`)
+  }
+  await live.dispose?.()
+})
+
+// ---- S13：拒绝参数按模型隔离，remap 不得重新注入 ----
+test("模型 A 拒绝 reasoningEffort 后，路由到 B 的请求仍携带该参数", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["alpha-free", "beta-free"] },
+    models: [
+      model("alpha-free", { variants: [{ id: "high", settings: { reasoningEffort: "high" } }] }),
+      model("beta-free", { variants: [{ id: "low", settings: { reasoningEffort: "low" } }] }),
+    ],
+  })
+  const live = await env.start()
+  const body = { model: "free-rotate", messages: [{ role: "user", content: "hello" }], reasoningEffort: "high" }
+  const first = await request(live.hooks, { sessionID: "scoped", variant: "high", body })
+  assert.equal(first.body.model, "alpha-free")
+  await respond(live.hooks, {
+    sessionID: "scoped",
+    status: 400,
+    body: JSON.stringify({ error: { message: "Validation: Unsupported parameter(s): `reasoningEffort`" } }),
+  })
+
+  // 让 A 冷却（另一个 session 的失败即可），同一 session 下次必然路由到 B。
+  await request(live.hooks, { sessionID: "cooler" })
+  await respond(live.hooks, { sessionID: "cooler", status: 429, body: "rate limited" })
+  const second = await request(live.hooks, { sessionID: "scoped", variant: "high", body })
+  assert.equal(second.body.model, "beta-free")
+  assert.equal(second.body.reasoningEffort, "low", "B never rejected the parameter; it may still be remapped, but must not be stripped")
+  await live.dispose?.()
+})
+
+test("变体重映射不会重新加入该模型已拒绝的 effort 参数", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["nemotron"] },
+    models: [model("nemotron", { variants: [{ id: "low", settings: { reasoningEffort: "low" } }] })],
+  })
+  const live = await env.start()
+  const message = "Validation: Unsupported parameter(s): `reasoningEffort`"
+  const body = { model: "free-rotate", messages: [{ role: "user", content: "hello" }], reasoningEffort: "high" }
+  const first = await request(live.hooks, { sessionID: "remap", variant: "high", body })
+  assert.equal(first.body.reasoningEffort, "low", "variant high is remapped to the only supported tier")
+  await respond(live.hooks, { sessionID: "remap", status: 400, body: JSON.stringify({ error: { message } }) })
+  await retry(live.hooks, { sessionID: "remap", message })
+
+  const again = await request(live.hooks, { sessionID: "remap", variant: "high", body })
+  assert.equal(Object.hasOwn(again.body, "reasoningEffort"), false, "remap must not re-add a rejected parameter")
   await live.dispose?.()
 })

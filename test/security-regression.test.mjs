@@ -13,6 +13,15 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
+// 文件级兜底：整个测试进程的 XDG 状态都指向临时目录，任何未隔离的写入都绝不触碰真实状态。
+for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) {
+  const dir = path.join(os.tmpdir(), "free-rotate-sec-fileguard", key.toLowerCase())
+  fs.mkdirSync(dir, { recursive: true })
+  process.env[key] = dir
+}
+process.env.HOME = path.join(os.tmpdir(), "free-rotate-sec-fileguard", "home")
+fs.mkdirSync(process.env.HOME, { recursive: true })
+
 const pluginPath = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "index.js")).href
 const { default: plugin, classifyProviderError, isContextOverflow, readCooldowns } = await import(pluginPath)
 
@@ -79,7 +88,7 @@ function isolate(t, { config = { explore: 0 }, models = [], stateEnv = true } = 
   return { root, home, configHome, stateHome, project, stateDir, homeStateDir, ctx, hooks, start }
 }
 
-async function request(hooks, { sessionID = "s1", kind = "primary", body } = {}) {
+async function request(hooks, { sessionID = "s1", kind = "primary", body, requestID } = {}) {
   const payload = body ?? { model: "free-rotate", messages: [{ role: "user", content: "hello" }] }
   const event = {
     request: new Request("http://localhost/v1/chat/completions", {
@@ -89,15 +98,17 @@ async function request(hooks, { sessionID = "s1", kind = "primary", body } = {})
     }),
     sessionID,
     kind,
+    ...(requestID ? { requestID } : {}),
   }
   await hooks["http.request"](event)
   return { event, body: JSON.parse(await event.request.text()) }
 }
 
-const respond = (hooks, { sessionID = "s1", kind = "primary", status = 200, body = "ok", retryAfter } = {}) =>
+const respond = (hooks, { sessionID = "s1", kind = "primary", status = 200, body = "ok", retryAfter, requestID } = {}) =>
   hooks["http.response"]({
     sessionID,
     kind,
+    ...(requestID ? { requestID } : {}),
     response: new Response(body, { status, headers: retryAfter ? { "retry-after": String(retryAfter) } : {} }),
   })
 
@@ -442,7 +453,9 @@ test("响应 400 普通错误：不冷却不旋转", async (t) => {
   await live.dispose?.()
 })
 
-test("retry 先于响应且消息通用时：不重试也不误冷却（已知有序依赖）", async (t) => {
+// 行为变更（原用例锁定的是“retry 先消费记录，响应再也无法归因”的旧限制）：
+// 通用 400 不再消费在途记录；响应钩子读体后才决定是否冷却。
+test("retry 先于响应且消息通用时：保留归因，响应读到具体文本后冷却（新行为）", async (t) => {
   const env = isolate(t, {
     config: { explore: 0, prefer: ["alpha-free", "beta-free"] },
     models: [model("alpha-free"), model("beta-free")],
@@ -460,13 +473,12 @@ test("retry 先于响应且消息通用时：不重试也不误冷却（已知�
   }
   await live.hooks.retry(retryBeforeResponse)
   assert.notEqual(retryBeforeResponse.decision?.retry, true, "generic retry message must not trigger model-unavailable retry")
+  assert.equal(retryBeforeResponse.decision, undefined, "generic 400 must not set a retry decision")
+  assert.equal(readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).size, 0, "generic 400 cools nothing on its own")
 
   await respond(live.hooks, { sessionID: "order-1", status: 400, body: "Model is unavailable." })
-  assert.equal(readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).size, 0, "must not cool when retry already consumed record")
-
-  const second = await request(live.hooks, { sessionID: "order-2" })
-  assert.equal(second.body.model, "alpha-free", "must not rotate away on ambiguous ordering")
-  await respond(live.hooks, { sessionID: "order-2" })
+  const cooled = readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json"))
+  assert.equal(cooled.get("alpha-free")?.reason, "model-unavailable", "the response hook can still attribute the specific message")
   await live.dispose?.()
 })
 
@@ -634,4 +646,161 @@ test("重试 400 Free usage limit：允许重试（响应先到、归因记录�
   await live.hooks.retry(event)
   assert.deepEqual(event.decision, { retry: true, delay: 300 }, "a 400 free-limit must be retried so the request can rotate")
   await live.dispose?.()
+})
+
+// ---- S7 / S10：状态码与错误文本在两个钩子里的统一处理 ----
+test("响应钩子读所有非 2xx 的响应体：403/500 上的额度耗尽文本也按 FreeUsageLimit 冷却", async (t) => {
+  for (const status of [403, 500]) {
+    const env = isolate(t, {
+      config: { explore: 0, shortCooldownMs: 1_000, prefer: ["alpha-free"] },
+      models: [model("alpha-free")],
+    })
+    const live = await env.start()
+    const sessionID = `quota-${status}`
+    await request(live.hooks, { sessionID })
+    await respond(live.hooks, { sessionID, status, body: FREE_LIMIT_400 })
+    const rec = readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).get("alpha-free")
+    assert.ok(rec, `${status} with quota text must cool the model`)
+    assert.equal(rec.reason, "FreeUsageLimit", `${status} with quota text must not be treated as a plain client/server error`)
+    assert.ok(rec.until > Date.now() + 60_000, "quota cooldown falls back to the next UTC midnight")
+    await live.dispose?.()
+  }
+})
+
+test("408 在响应钩子也只给短 request-timeout 冷却", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, shortCooldownMs: 1_500, prefer: ["alpha-free"] },
+    models: [model("alpha-free")],
+  })
+  const live = await env.start()
+  await request(live.hooks, { sessionID: "timeout-resp" })
+  await respond(live.hooks, { sessionID: "timeout-resp", status: 408, body: "timeout" })
+  const rec = readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).get("alpha-free")
+  assert.equal(rec?.reason, "request-timeout")
+  assert.ok(rec.until > Date.now() && rec.until <= Date.now() + 1_600)
+  await live.dispose?.()
+})
+
+test("普通 429 与 5xx：响应和 retry 两个钩子的理由与冷却时长一致", async (t) => {
+  const cooldownFile = (env) => path.join(env.stateDir, "free-rotate.cooldowns.json")
+  const config = { explore: 0, shortCooldownMs: 1_000, freeLimitCooldownMs: 60_000, prefer: ["alpha-free"] }
+
+  const responseEnv = isolate(t, { config, models: [model("alpha-free")] })
+  const responseLive = await responseEnv.start()
+  await request(responseLive.hooks, { sessionID: "429-resp" })
+  await respond(responseLive.hooks, { sessionID: "429-resp", status: 429, body: "slow down" })
+  const r429 = readCooldowns(cooldownFile(responseEnv)).get("alpha-free")
+  assert.equal(r429?.reason, "rate-limit", "plain 429 in the response hook uses the unified reason")
+  assert.ok(r429.until > Date.now() + 59_000, "plain 429 uses freeLimitCooldownMs, not shortCooldownMs")
+  await responseLive.dispose?.()
+
+  const retryEnv = isolate(t, { config, models: [model("alpha-free")] })
+  const retryLive = await retryEnv.start()
+  await request(retryLive.hooks, { sessionID: "429-retry" })
+  await retryLive.hooks.retry({
+    sessionID: "429-retry",
+    kind: "primary",
+    attempt: 1,
+    model: { providerID: "opencode", id: "free-rotate" },
+    error: { status: 429, type: "rate-limit" },
+  })
+  const r429Retry = readCooldowns(cooldownFile(retryEnv)).get("alpha-free")
+  assert.equal(r429Retry?.reason, "rate-limit")
+  assert.ok(r429Retry.until > Date.now() + 59_000)
+  await retryLive.dispose?.()
+
+  const serverEnv = isolate(t, { config, models: [model("alpha-free")] })
+  const serverLive = await serverEnv.start()
+  await request(serverLive.hooks, { sessionID: "5xx-resp" })
+  await respond(serverLive.hooks, { sessionID: "5xx-resp", status: 503, body: "overloaded" })
+  assert.equal(readCooldowns(cooldownFile(serverEnv)).get("alpha-free")?.reason, "http-503")
+  await serverLive.dispose?.()
+
+  const retryServerEnv = isolate(t, { config, models: [model("alpha-free")] })
+  const retryServerLive = await retryServerEnv.start()
+  await request(retryServerLive.hooks, { sessionID: "5xx-retry" })
+  await retryServerLive.hooks.retry({
+    sessionID: "5xx-retry",
+    kind: "primary",
+    attempt: 1,
+    model: { providerID: "opencode", id: "free-rotate" },
+    error: { status: 503, type: "internal" },
+  })
+  const r5xx = readCooldowns(cooldownFile(retryServerEnv)).get("alpha-free")
+  assert.equal(r5xx?.reason, "http-503", "5xx in the retry hook must not use a retry-<type> reason")
+  assert.ok(r5xx.until <= Date.now() + 1_100, "5xx keeps the short cooldown")
+  await retryServerLive.dispose?.()
+})
+
+// ---- S9 / S12：归因记录不能被歧义或成功窗口吞掉 ----
+test("ambiguous retry 保留在途记录，后续带请求 id 的失败仍能归因", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["alpha-free", "vision-free"] },
+    models: [model("alpha-free"), model("vision-free", { capabilities: { input: ["text", "image"] } })],
+  })
+  const live = await env.start()
+  const a = await request(live.hooks, { sessionID: "amb", requestID: "r1" })
+  const b = await request(live.hooks, { sessionID: "amb", requestID: "r2", body: imageBody() })
+  assert.deepEqual([a.body.model, b.body.model], ["alpha-free", "vision-free"])
+
+  await live.hooks.retry({
+    sessionID: "amb",
+    kind: "primary",
+    attempt: 1,
+    model: { providerID: "opencode", id: "free-rotate" },
+    error: { status: 429, type: "rate-limit" },
+  })
+  const file = path.join(env.stateDir, "free-rotate.cooldowns.json")
+  assert.equal(readCooldowns(file).size, 0, "ambiguous retry cools nothing")
+  await respond(live.hooks, { sessionID: "amb", requestID: "r2", status: 429, body: "rate limited" })
+  assert.equal(readCooldowns(file).has("vision-free"), true, "the in-flight record survived the ambiguous retry")
+  await live.dispose?.()
+})
+
+test("带请求 id 的响应不能命中已成功的记录（includeOk=false）", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["alpha-free", "vision-free"] },
+    models: [model("alpha-free"), model("vision-free", { capabilities: { input: ["text", "image"] } })],
+  })
+  const live = await env.start()
+  const a = await request(live.hooks, { sessionID: "id-ok", requestID: "r1" })
+  const b = await request(live.hooks, { sessionID: "id-ok", requestID: "r2", body: imageBody() })
+  assert.deepEqual([a.body.model, b.body.model], ["alpha-free", "vision-free"])
+  await respond(live.hooks, { sessionID: "id-ok", requestID: "r1", status: 200 })
+
+  const file = path.join(env.stateDir, "free-rotate.cooldowns.json")
+  // 这条失败挂着已成功请求的 id：不能把后来的失败算到 alpha 上。
+  await respond(live.hooks, { sessionID: "id-ok", requestID: "r1", status: 429, body: "rate limited" })
+  assert.equal(readCooldowns(file).has("alpha-free"), false)
+
+  // 换成在途请求的 id 仍然可以正常归因。
+  await respond(live.hooks, { sessionID: "id-ok", requestID: "r2", status: 429, body: "rate limited" })
+  assert.equal(readCooldowns(file).has("vision-free"), true)
+  await live.dispose?.()
+})
+
+// ---- S14：任何来源的 until 都不超过 24 小时 ----
+test("冷却上限 24 小时：两个钩子里极大的 Retry-After 都被截断", async (t) => {
+  const config = { explore: 0, prefer: ["alpha-free"] }
+  const responseEnv = isolate(t, { config, models: [model("alpha-free")] })
+  const responseLive = await responseEnv.start()
+  await request(responseLive.hooks, { sessionID: "clamp-resp" })
+  await respond(responseLive.hooks, { sessionID: "clamp-resp", status: 429, body: "rate limited", retryAfter: 40 * 24 * 3600 })
+  const rec = readCooldowns(path.join(responseEnv.stateDir, "free-rotate.cooldowns.json")).get("alpha-free")
+  assert.ok(rec.until <= Date.now() + 24 * 3600_000 + 2_000, `response cooldown must be clamped, got ${rec.until - Date.now()}ms`)
+  await responseLive.dispose?.()
+
+  const retryEnv = isolate(t, { config, models: [model("alpha-free")] })
+  const retryLive = await retryEnv.start()
+  await request(retryLive.hooks, { sessionID: "clamp-retry" })
+  await retryLive.hooks.retry({
+    sessionID: "clamp-retry",
+    kind: "primary",
+    attempt: 1,
+    model: { providerID: "opencode", id: "free-rotate" },
+    error: { status: 429, type: "rate-limit", retryAfter: 40 * 24 * 3600 },
+  })
+  const rec2 = readCooldowns(path.join(retryEnv.stateDir, "free-rotate.cooldowns.json")).get("alpha-free")
+  assert.ok(rec2.until <= Date.now() + 24 * 3600_000 + 2_000, `retry cooldown must be clamped, got ${rec2.until - Date.now()}ms`)
+  await retryLive.dispose?.()
 })

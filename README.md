@@ -20,33 +20,45 @@ for the Git release and local-directory options.
 - Vision routing: image requests only go to models with confirmed `image`
   input; unknown attachment types are treated conservatively.
 - Round-robin by default, health-aware: each new session, including every
-  subagent, takes the next model on a ring where recently successful models
-  come first and models that recently hit their free limit go last (demoted
-  for up to 6 hours, then retried). So load and quota spread across the pool,
-  known-good models are favoured, and dead models are only probed when
-  nothing healthy is available. Cooling models are always skipped, and a
-  session stays on its model until that model fails; the retry then continues
-  from the next model on the ring. The turn counter and the health memory are
-  shared across processes and survive restarts. `strategy: "prefer"` restores
-  the older behaviour of always trying the `prefer` list first; see
-  [Selection strategy](#selection-strategy).
-- Session stickiness, 429 `Retry-After` cooldowns persisted across restarts,
-  non-recoverable 4xx neither retried nor cooled, all-cooling fails closed.
+  subagent, takes the next model on a health-ordered ring: recently successful
+  models first (newest success first), unknown models next, models with a
+  recent persistent failure last. Persistent failures — free-limit quota
+  exhaustion and "model is unavailable" — demote a model for 6 hours;
+  transient failures (plain 429, 5xx, request timeout) cool the model only and
+  do not demote it. Demotion expires after 6 hours and a successful probe
+  promotes the model again. Demoted models are used only when nothing healthier
+  is available, and cooling models are always skipped. The turn counter and
+  per-model health memory (last success / last failure) live in
+  `free-rotate.round-robin.json` under the state directory, shared across
+  processes in both directions: refreshed from disk every few seconds,
+  successes flushed periodically, failures written immediately, surviving
+  restarts, and entries for models no longer in the catalog are dropped.
+  `strategy: "prefer"` restores the older behaviour of always trying the
+  `prefer` list first; see [Selection strategy](#selection-strategy).
+- Session stickiness: a session keeps its model until that model fails or is
+  demoted. Title requests never consume a turn and never pin the session to a
+  model: they reuse the session's current model when possible, otherwise the
+  healthiest available model. `429` `Retry-After` cooldowns are persisted
+  across restarts; non-recoverable 4xx are neither retried nor cooled;
+  all-cooling fails closed.
 - Explicit failure when nothing can serve a request (empty pool, every model
   cooling down, or none meets the context/image requirements): nothing is sent
   upstream. The plugin fails immediately with a `free_rotate_no_free_model`
   error that says how many models are rate-limited or unavailable and the
   earliest retry time, including for session compaction. It is not retried
   against a cold pool and never falls back to a paid model.
-- A 400 explicitly saying `Model is unavailable` cools the attributable free
-  model for 30 minutes by default and permits a bounded retry; other 400s are
-  neither retried nor cooled unless listed below. Ambiguous concurrent failures
-  are not attributed or retried under this exception.
-- Quota exhaustion is recognised on a 400 too. The gateway answers some models
-  (observed on `iceman-free`) with `400` plus `Free usage limit reached`
-  instead of `429`. That is treated as a free limit: the model is cooled until
-  `Retry-After` or the next UTC midnight, recorded in health memory, and the
-  request rotates to the next model.
+- A 400/410 saying the model is unavailable or deprecated cools it with
+  exponential backoff (30-minute default, doubling on each later failure,
+  capped at 24 h) and permits a bounded retry; any single cooldown is capped
+  at 24 h. Ambiguous concurrent failures are not attributed or retried under
+  this exception.
+- Quota exhaustion is recognised by error text, regardless of HTTP status code,
+  in both the response and retry hooks: a response or retry error whose text
+  contains `FreeUsageLimit` or `Free usage limit` (some models answer 400,
+  others 429) is treated as a free limit — the model is cooled until
+  `Retry-After` or the next UTC midnight and demoted. A plain HTTP 429 without
+  that text is cooled until `Retry-After` or `freeLimitCooldownMs` and is not
+  demoted.
 - Reasoning tiers: the alias offers three tiers, `none`, `medium` and `max`. A
   tier is only a request parameter; it never decides which free model serves
   the request. When the selected model does not offer the requested tier, the
@@ -65,8 +77,7 @@ for the Git release and local-directory options.
   `reasoningSummary` into the request, because those are provider options
   rather than wire fields. The alias's synthetic `default` variant is never
   remapped. A 400 that names an
-  unsupported parameter removes that parameter for the session and permits a
-  bounded retry without cooling the model.
+  A 400 naming an unsupported parameter removes that parameter for the model that rejected it (not for other models) and permits a bounded retry without cooling the model.
 - Retry hooks cannot bypass OpenCode's [built-in maximum attempt count](https://opencode.ai/docs/build/plugins/server/#retry-policy).
   The host may stop before all eligible free models have been tried; no full-pool
   traversal is guaranteed. Later plugins can also override retry decisions.
@@ -133,13 +144,15 @@ global OpenCode config directory (`~/.config/opencode/free-rotate.json`):
 
 | Value | Behaviour |
 | --- | --- |
-| `round-robin` (default) | Every new session takes the next model on a health-ordered ring: recently successful models first, models with a free-limit failure in the last 6 hours last. `prefer` and `explore` are ignored. |
+| `round-robin` (default) | Every new session takes the next model on a health-ordered ring: recently successful models first (newest first), unknown models next, models with a recent persistent failure (free-limit exhaustion or "model is unavailable") last for 6 hours; transient failures cool only and never demote. Demoted models are used only when nothing healthier is available. `prefer` and `explore` are ignored. |
 | `prefer` | Always try the `prefer` list first, in order. `explore` still applies. |
 
-Any other value falls back to `round-robin`. Under both strategies a session
-keeps its model until that model fails, image and context requirements are
-enforced, and cooling models are skipped. After a failure the retry continues
-from the next model on the ring rather than from its start.
+Any other value falls back to `round-robin`. A session keeps its model until
+that model fails or is demoted; image and context requirements are enforced,
+and cooling models are skipped. After a failure the retry continues from the
+next model on the ring under `round-robin`; under `prefer` the retry goes to
+the highest-ranked available model again — there is no ring continuation under
+`prefer`.
 
 The round-robin counter lives in `free-rotate.round-robin.json` under the state
 directory and is shared by every process. If it cannot be read or written, the
@@ -167,8 +180,9 @@ HTTP response may precede a later streaming error. The classifier recognizes the
 message in plain text or a JSON `error.message`; generic status codes and
 undocumented error codes alone are not treated as model failures.
 
-Other keys: `shortCooldownMs`, `freeLimitCooldownMs`, `retryDelayMs`,
-`contextReserve`, `catalogTtlMs`, `strategy`, `explore`, `prefer`, `exclude`.
+Other keys: `autoModelID` (the virtual model id, default `free-rotate`),
+`shortCooldownMs`, `freeLimitCooldownMs`, `retryDelayMs`, `contextReserve`,
+`catalogTtlMs`, `strategy`, `explore`, `prefer`, `exclude`.
 
 ## Install
 
@@ -182,15 +196,13 @@ cp package.json ~/.config/opencode/plugins/free-rotate/
 # Then start OpenCode (or /reload) and pick "Free Rotate" in /models.
 ```
 
-Verified with an isolated OpenCode CLI (`--standalone`, temp `HOME`/`XDG_*`):
-the alias appears in `opencode models` without touching user configuration.
 Remove by deleting the `free-rotate` plugin directory and reloading; state
 files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.4.4'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.4.5'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 

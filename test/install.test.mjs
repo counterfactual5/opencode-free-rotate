@@ -44,10 +44,14 @@ test("npm pack --dry-run 仅包含安全文件", () => {
     // npm pack --dry-run 输出 tarball 名称到 stdout
     assert.match(output, /opencode-free-rotate-\d+\.\d+\.\d+/, "should produce tarball name for this package")
     // 检查 tarball 内容：npm notice 输出到 stderr，但我们验证 package.json files array 是安全的
-    // 这里通过检查 package.json files array 间接验证
-    const safeFiles = ["src/", "README.md", "SECURITY.md", "LICENSE"]
-    for (const f of safeFiles) {
-      assert.ok(pkg.files.some(fn => fn === fn || fn.startsWith(f)), `package.json files should include safe path ${f}`)
+    // 这里通过检查 package.json files array 间接验证。
+    // 断言方向：每个必须发布的路径都要被某个 files 条目覆盖——精确匹配、
+    // 以 / 结尾的目录条目包含它，或普通前缀（与 test/release-check.mjs 对
+    // files 的解释一致：条目要么精确等于安全路径，要么位于安全目录之下）。
+    const requiredPaths = ["src/index.js", "README.md", "SECURITY.md", "LICENSE"]
+    const coveredBy = (entry, p) => entry.length > 0 && p.startsWith(entry)
+    for (const f of requiredPaths) {
+      assert.ok(pkg.files.some(fn => coveredBy(fn, f)), `package.json files should cover required published path ${f}`)
     }
   } catch (e) {
     // npm pack may not be available in all environments; skip if absent
