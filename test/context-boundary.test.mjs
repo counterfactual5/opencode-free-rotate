@@ -45,6 +45,9 @@ test('isolated mocked context boundaries, overflow, vision, cooldown and retry',
     await hooks['http.request'](ev)
     return { session, model: JSON.parse(await ev.request.text()).model }
   }
+  // 断言只关心窗口/估算边界：把轮询号归零，使每次选择都从健康环首开始。
+  const resetTurn = () => fs.writeFileSync(path.join(process.env.XDG_STATE_HOME, 'opencode', 'free-rotate', 'free-rotate.round-robin.json'), JSON.stringify({ version: 1, n: 0, okAt: {}, failAt: {} }))
+  const pick = async (...args) => { resetTurn(); return request(...args) }
   async function response(session, status, text) { await hooks['http.response']({ requestID: session, sessionID: session, kind: 'primary', response: new Response(text, { status }) }) }
   await t.test('tool call arguments count toward context', async () => {
     const event = { requestID: 'tool', sessionID: 'tool', kind: 'primary', request: new Request('http://localhost/mock', { method: 'POST', body: JSON.stringify({ model: 'free-rotate', messages: [{ role: 'assistant', content: null, tool_calls: [{ id: 'call', type: 'function', function: { name: 'execute', arguments: 'x'.repeat(400000) } }] }] }) }) }
@@ -56,18 +59,18 @@ test('isolated mocked context boundaries, overflow, vision, cooldown and retry',
     await hooks['http.request'](event)
     assert.equal(JSON.parse(await event.request.text()).model, 'large')
   })
-  assert.equal((await request(1)).model, 'medium', '20k window cannot accommodate 32k reserve')
-  assert.equal((await request(67999)).model, 'medium')
-  assert.equal((await request(68000)).model, 'medium', 'exact 100k window boundary fits')
-  assert.equal((await request(68001)).model, 'large')
-  assert.equal((await request(168000)).model, 'large', 'exact 200k window boundary fits')
-  assert.equal((await request(168001)).model, 'large', 'overflow falls back to largest available')
-  assert.equal((await request(64000, { image: true })).model, 'medium', 'image adds 4000 estimated tokens')
-  assert.equal((await request(64001, { image: true })).model, 'large')
+  assert.equal((await pick(1)).model, 'medium', '20k window cannot accommodate 32k reserve')
+  assert.equal((await pick(67999)).model, 'medium')
+  assert.equal((await pick(68000)).model, 'medium', 'exact 100k window boundary fits')
+  assert.equal((await pick(68001)).model, 'large')
+  assert.equal((await pick(168000)).model, 'large', 'exact 200k window boundary fits')
+  assert.equal((await pick(168001)).model, 'large', 'overflow falls back to largest available')
+  assert.equal((await pick(64000, { image: true })).model, 'medium', 'image adds 4000 estimated tokens')
+  assert.equal((await pick(64001, { image: true })).model, 'large')
   const overflow = await request(168001)
   await response(overflow.session, 400, 'maximum context length exceeded')
   assert.equal((await request(168001)).model, 'large', 'overflow response does not cool largest model')
-  const failed = await request(1)
+  const failed = await pick(1)
   await response(failed.session, 429, 'rate limit')
   assert.equal((await request(1)).model, 'large', '429 cools preferred eligible model')
   const retry = await request(1)

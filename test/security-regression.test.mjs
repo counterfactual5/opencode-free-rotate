@@ -272,9 +272,9 @@ test("响应 4xx：不可恢复客户端错误不冷却模型", async (t) => {
   await respond(live.hooks, { sessionID: "bad-request", status: 400, body: "invalid request" })
   assert.equal(readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).size, 0)
 
-  const second = await request(live.hooks, { sessionID: "after-400" })
-  assert.equal(second.body.model, "alpha-free", "a 400 must not rotate away from the model")
-  await respond(live.hooks, { sessionID: "after-400" })
+  const second = await request(live.hooks, { sessionID: "bad-request" })
+  assert.equal(second.body.model, "beta-free", "a 400 rotates to the next model without cooling")
+  await respond(live.hooks, { sessionID: "bad-request" })
   await live.dispose?.()
 })
 
@@ -436,7 +436,7 @@ test("分类器：只对精确的不可用消息生效", () => {
   assert.equal(classifyProviderError(null), "unknown")
 })
 
-test("响应 400 普通错误：不冷却不旋转", async (t) => {
+test("响应 400 普通错误：不冷却，但换下一个模型", async (t) => {
   const env = isolate(t, {
     config: { explore: 0, prefer: ["alpha-free", "beta-free"] },
     models: [model("alpha-free"), model("beta-free")],
@@ -447,9 +447,9 @@ test("响应 400 普通错误：不冷却不旋转", async (t) => {
   await respond(live.hooks, { sessionID: "bad-1", status: 400, body: "invalid request" })
   assert.equal(readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).size, 0)
 
-  const second = await request(live.hooks, { sessionID: "bad-2" })
-  assert.equal(second.body.model, "alpha-free", "a plain 400 must not rotate away from the model")
-  await respond(live.hooks, { sessionID: "bad-2" })
+  const second = await request(live.hooks, { sessionID: "bad-1" })
+  assert.equal(second.body.model, "beta-free", "a plain 400 rotates to the next model without cooling")
+  await respond(live.hooks, { sessionID: "bad-1" })
   await live.dispose?.()
 })
 

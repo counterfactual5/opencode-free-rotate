@@ -145,8 +145,8 @@ const turn = (env) => {
   }
 }
 
-test("默认即轮询：健康环排序，最近成功的模型开启周期，prefer 不参与", async (t) => {
-  const env = isolate(t, { config: { explore: 0, prefer: ["c-free", "a-free", "b-free"] } })
+test("默认即轮询：健康环排序，最近成功的模型开启周期，prefer 只做同档内排序", async (t) => {
+  const env = isolate(t, { config: { prefer: ["c-free", "a-free", "b-free"] } })
   const live = await env.start()
   const picks = []
   for (const id of ["s1", "s2", "s3", "s4"]) {
@@ -154,8 +154,9 @@ test("默认即轮询：健康环排序，最近成功的模型开启周期，pr
     picks.push(result.body.model)
     await respond(live.hooks, { sessionID: id })
   }
-  // 每个成功都会把该模型提到环首，所以周期以最近成功的模型开环。
-  assert.deepEqual(picks, ["a-free", "b-free", "c-free", "c-free"], "round-robin follows the health ring, not prefer")
+  // 每个成功都会把该模型提到环首，所以周期以最近成功的模型开环；
+  // prefer 只决定同档内的先后（首轮 c 在 a、b 之前）。
+  assert.deepEqual(picks, ["c-free", "a-free", "b-free", "b-free"], "round-robin follows the health ring; prefer breaks ties")
   assert.equal(turn(env), 4, "each new session consumes exactly one turn")
   await live.dispose?.()
 })
@@ -444,28 +445,17 @@ test("失败垫底有时效：超过 6 小时的失败不再压底", async (t) =
   await live.dispose?.()
 })
 
-test("strategy: prefer 保留旧行为；未知取值回退轮询", async (t) => {
-  const preferred = isolate(t, { config: { explore: 0, strategy: "prefer", prefer: ["c-free", "a-free"] } })
-  const livePreferred = await preferred.start()
+test("旧配置里的 strategy 键被忽略：仍然轮询，prefer 只排序", async (t) => {
+  const env = isolate(t, { config: { strategy: "prefer", prefer: ["c-free", "a-free"] } })
+  const live = await env.start()
   const picks = []
   for (const id of ["p1", "p2", "p3"]) {
-    const result = await request(livePreferred.hooks, { sessionID: id })
+    const result = await request(live.hooks, { sessionID: id })
     picks.push(result.body.model)
-    await respond(livePreferred.hooks, { sessionID: id })
+    await respond(live.hooks, { sessionID: id })
   }
-  assert.deepEqual(picks, ["c-free", "c-free", "c-free"], "prefer keeps picking the preferred model")
-  await livePreferred.dispose?.()
-
-  const unknown = isolate(t, { config: { explore: 0, strategy: "roundrobin", prefer: ["c-free"] } })
-  const liveUnknown = await unknown.start()
-  const rotated = []
-  for (const id of ["u1", "u2"]) {
-    const result = await request(liveUnknown.hooks, { sessionID: id })
-    rotated.push(result.body.model)
-    await respond(liveUnknown.hooks, { sessionID: id })
-  }
-  assert.deepEqual(rotated, ["a-free", "b-free"], "an unknown strategy name falls back to round-robin")
-  await liveUnknown.dispose?.()
+  assert.deepEqual(picks, ["c-free", "a-free", "b-free"], "strategy is gone: sessions rotate even with the legacy key set")
+  await live.dispose?.()
 })
 
 // ---- S1：标题请求不消耗轮次、不 pin ----

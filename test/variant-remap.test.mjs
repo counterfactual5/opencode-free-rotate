@@ -407,7 +407,10 @@ test("模型 A 拒绝 reasoningEffort 后，路由到 B 的请求仍携带该参
   })
 
   // 让 A 冷却（另一个 session 的失败即可），同一 session 下次必然路由到 B。
-  await request(live.hooks, { sessionID: "cooler" })
+  // 轮询计数归零，确保 cooler 会话恰好选到 A。
+  fs.writeFileSync(path.join(env.stateDir, "free-rotate.round-robin.json"), JSON.stringify({ version: 1, n: 0, okAt: {}, failAt: {} }))
+  const cooler = await request(live.hooks, { sessionID: "cooler" })
+  assert.equal(cooler.body.model, "alpha-free")
   await respond(live.hooks, { sessionID: "cooler", status: 429, body: "rate limited" })
   const second = await request(live.hooks, { sessionID: "scoped", variant: "high", body })
   assert.equal(second.body.model, "beta-free")

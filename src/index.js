@@ -9,9 +9,8 @@ import path from "path"
 // 历史不可重建，绝不删 ID 发 delta，也绝不转发给未经确认的上游。
 // 可选配置：项目 .opencode/free-rotate.json 或 ~/.config/opencode/free-rotate.json，
 // 只读 autoModelID / shortCooldownMs / freeLimitCooldownMs / retryDelayMs /
-// contextReserve / catalogTtlMs / strategy / explore / prefer / exclude /
-// unavailableCooldownMs；tiers 等旧字段忽略。
-
+// contextReserve / catalogTtlMs / exclude / unavailableCooldownMs；tiers 等旧字段忽略。
+// 只有一种路由策略（健康感知轮询）；prefer 只是同健康档内的排序提示。
 const DEFAULTS = {
   autoModelID: "free-rotate",
   shortCooldownMs: 5 * 60_000,
@@ -19,10 +18,6 @@ const DEFAULTS = {
   retryDelayMs: 300,
   contextReserve: 32_000,
   catalogTtlMs: 60_000,
-  // round-robin：每个新会话领轮询环上的下一个模型，会话内保持粘性。
-  // prefer：始终优先 prefer 列表里最靠前的可用模型（旧行为）。
-  strategy: "round-robin",
-  explore: 0.1,
   prefer: [],
   exclude: [],
   unavailableCooldownMs: 30 * 60_000,
@@ -809,9 +804,6 @@ export default {
       retryDelayMs: userCfg.retryDelayMs ?? DEFAULTS.retryDelayMs,
       contextReserve: userCfg.contextReserve ?? DEFAULTS.contextReserve,
       catalogTtlMs: userCfg.catalogTtlMs ?? DEFAULTS.catalogTtlMs,
-      // 只接受已知的两个策略名；其余值回退默认，避免拼写错误悄悄改变行为。
-      strategy: userCfg.strategy === "prefer" ? "prefer" : DEFAULTS.strategy,
-      explore: userCfg.explore ?? DEFAULTS.explore,
       prefer: Array.isArray(userCfg.prefer) ? userCfg.prefer : DEFAULTS.prefer,
       exclude: Array.isArray(userCfg.exclude) ? userCfg.exclude : DEFAULTS.exclude,
       unavailableCooldownMs: typeof userCfg.unavailableCooldownMs === "number" &&
@@ -1098,6 +1090,7 @@ export default {
     const pick = (models, sessionID, hasImage, need, kind) => {
       const now = Date.now()
       const isTitle = kind === "title"
+      // prefer 只是同健康档内的排序提示（不是独立策略）。
       const rank = (m) => {
         const i = cfg.prefer.indexOf(m.id)
         return i === -1 ? cfg.prefer.length : i
@@ -1132,6 +1125,8 @@ export default {
             const newer = (healthOk.get(b.id) ?? 0) - (healthOk.get(a.id) ?? 0)
             if (newer !== 0) return newer
           }
+          const ra = rank(a), rb = rank(b)
+          if (ra !== rb) return ra - rb
           return byId(a, b)
         })
         const okSet = new Set(ok)
@@ -1140,22 +1135,11 @@ export default {
         const healthyList = healthy.length ? healthy : okRing
         // 标题请求是后台附属请求：沿用可用粘性，否则直接取健康环首；
         // 既不消耗轮询号，也不改写粘性/分配/lastModel。
-        // prefer 策略下标题也尊重偏好顺序；轮询策略取健康环首。
-        if (isTitle) {
-          const head = cfg.strategy === "prefer" ? [...ok].sort((a, b) => rank(a) - rank(b))[0] : healthyList[0]
-          return { ...head, why: "title" }
-        }
+        if (isTitle) return { ...healthyList[0], why: "title" }
         const first = !assigned.has(sessionID)
         assigned.set(sessionID, now)
         let picked
-        if (cfg.strategy === "prefer") {
-          ok.sort((a, b) => rank(a) - rank(b))
-          if (first && cfg.explore > 0 && ok.length > 1 && Math.random() < cfg.explore) {
-            picked = { model: ok[1 + Math.floor(Math.random() * (ok.length - 1))], why: "explore" }
-          } else {
-            picked = { model: ok[0], why: first ? "first" : "retry-best" }
-          }
-        } else if (first) {
+        if (first) {
           // 新会话只在“已知可用 + 未知”里轮；最近失败过的垫底，
           // 只有它们全都不可用时才会被探到。
           const turnNo = nextTurn()
@@ -1237,7 +1221,7 @@ export default {
     }
 
     log(
-      `loaded: catalog=runtime(ctx.model.list) strategy=${cfg.strategy} prefer=${cfg.prefer.length} exclude=${cfg.exclude.length} cooldown={persisted:${cooldown.size}}`,
+      `loaded: catalog=runtime(ctx.model.list) prefer=${cfg.prefer.length} exclude=${cfg.exclude.length} cooldown={persisted:${cooldown.size}}`,
     )
 
     await ctx.session.hook(

@@ -33,9 +33,11 @@ test('mock hook lifecycle: unavailable, concurrent responses, restart, retry and
   fs.writeFileSync(path.join(project, '.opencode', 'free-rotate.json'), JSON.stringify({ strategy: 'prefer', unavailableCooldownMs: 1000, explore: 0, retryDelayMs: 7 }))
   const state = path.join(root, 'state', 'opencode', 'free-rotate', 'free-rotate.cooldowns.json')
   const model = id => ({ id, providerID: 'opencode', enabled: true, status: 'active', cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }], limit: { context: 100000, output: 1000 }, capabilities: { input: ['text'] } })
+  // 池子可在阶段间收窄：需要验证“冷却到期后再试 alpha”时只留 alpha。
+  let pool = [model('alpha'), model('beta')]
   async function start() {
     const hooks = {}
-    const dispose = await plugin.setup({ location: { directory: project }, model: { list: async () => [model('alpha'), model('beta')] }, event: { subscribe: async function* () {} }, session: { hook: async (name, fn) => { hooks[name] = fn } } })
+    const dispose = await plugin.setup({ location: { directory: project }, model: { list: async () => pool }, event: { subscribe: async function* () {} }, session: { hook: async (name, fn) => { hooks[name] = fn } } })
     return { hooks, dispose }
   }
   async function request(hooks, id, sessionID = 's') {
@@ -76,6 +78,9 @@ test('mock hook lifecycle: unavailable, concurrent responses, restart, retry and
   assert.equal(await request(live.hooks, 'restart', 'other'), 'beta', 'cooldown survives restart')
   await response(live.hooks, 'restart', 200, 'other')
   now += 1001
+  pool = [model('alpha')] // 冷却已到期：只留 alpha，验证它会被再试
+  live.dispose() // 目录在实例内缓存，收窄池子后需重启实例
+  live = await start()
   assert.equal(await request(live.hooks, 'fail2', 'new'), 'alpha')
   await response(live.hooks, 'fail2', 400, 'new')
   assert.equal(history().alpha.count, 2)

@@ -33,8 +33,6 @@ for the Git release and local-directory options.
   processes in both directions: refreshed from disk every few seconds,
   successes flushed periodically, failures written immediately, surviving
   restarts, and entries for models no longer in the catalog are dropped.
-  `strategy: "prefer"` restores the older behaviour of always trying the
-  `prefer` list first; see [Selection strategy](#selection-strategy).
 - Session stickiness: a session keeps its model until that model fails or is
   demoted. Title requests never consume a turn and never pin the session to a
   model: they reuse the session's current model when possible, otherwise the
@@ -131,7 +129,6 @@ global OpenCode config directory (`~/.config/opencode/free-rotate.json`):
 
 ```json
 {
-  "strategy": "round-robin",
   "contextReserve": 32000,
   "unavailableCooldownMs": 1800000,
   "exclude": ["some-free-model"]
@@ -140,20 +137,19 @@ global OpenCode config directory (`~/.config/opencode/free-rotate.json`):
 
 ### Selection strategy
 
-`strategy` selects how a new session picks its model:
+There is one strategy. Every new session takes the next model on a
+health-ordered ring: recently successful models first (newest first), unknown
+models next, models with a recent persistent failure (free-limit exhaustion or
+"model is unavailable") last for 6 hours; transient failures cool only and
+never demote. Demoted models are used only when nothing healthier is available.
+`prefer` orders models inside the same health tier (unlisted models last, ties
+by id) and `exclude` removes models entirely. The legacy `strategy` and
+`explore` keys are ignored.
 
-| Value | Behaviour |
-| --- | --- |
-| `round-robin` (default) | Every new session takes the next model on a health-ordered ring: recently successful models first (newest first), unknown models next, models with a recent persistent failure (free-limit exhaustion or "model is unavailable") last for 6 hours; transient failures cool only and never demote. Demoted models are used only when nothing healthier is available. `prefer` and `explore` are ignored. |
-| `prefer` | Always try the `prefer` list first, in order. `explore` still applies. |
-
-Any other value falls back to `round-robin`. A session keeps its model until
-that model fails or is demoted; image and context requirements are enforced,
-and cooling models are skipped. After a failure the retry prefers the most
-recently successful candidate; otherwise it continues from the next model on
-the ring under `round-robin`. Under `prefer` the retry goes to the
-highest-ranked available model again — there is no ring continuation under
-`prefer`.
+A session keeps its model until that model fails or is demoted; image and
+context requirements are enforced, and cooling models are skipped. After a
+failure the retry prefers the most recently successful candidate; otherwise it
+continues from the next model on the ring.
 
 The round-robin counter lives in `free-rotate.round-robin.json` under the state
 directory and is shared by every process. If it cannot be read or written, the
@@ -183,7 +179,7 @@ undocumented error codes alone are not treated as model failures.
 
 Other keys: `autoModelID` (the virtual model id, default `free-rotate`),
 `shortCooldownMs`, `freeLimitCooldownMs`, `retryDelayMs`, `contextReserve`,
-`catalogTtlMs`, `strategy`, `explore`, `prefer`, `exclude`.
+`catalogTtlMs`, `prefer`, `exclude`.
 
 ## Install
 
@@ -230,4 +226,4 @@ see [SECURITY.md](SECURITY.md).
 Most heavy model routers maintain external benchmark feeds (like LMArena or Artificial Analysis) to dynamically rank models by reasoning intelligence. **`opencode-free-rotate` takes a different approach: on free tiers, availability beats benchmarks.**
 
 - **Reliability over Static Scores**: A "smarter" model that currently returns a `429 Rate Limited` or `500 Server Error` has 0% utility. This router prioritizes getting a working response right now, instantly failing over through the healthy candidate chain.
-- **Opt-in tailoring via `prefer`**: Round-robin is the default because free-tier quota is the scarce resource. If you would rather favour specific model families for heavier coding tasks (such as DeepSeek), set `"strategy": "prefer"` and order them in the `prefer` array in your `free-rotate.json`, letting you guide intelligence without the bloat of an external scoring engine.
+- **Opt-in ordering via `prefer`**: Health and quota decide the order; `prefer` only breaks ties inside the same health tier. If you want specific model families (such as DeepSeek) tried earlier, list them first in the `prefer` array in `free-rotate.json`.

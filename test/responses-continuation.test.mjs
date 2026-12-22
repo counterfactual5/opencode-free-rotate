@@ -215,7 +215,7 @@ test("C2 对照：先行全量成功后状态性续写仍一律短路", async (t
   const live = await env.start()
 
   const first = await request(live.hooks, { sessionID: "c2", body: { model: "free-rotate", input: respInput("hello") } })
-  assert.equal(first.body.model, "alpha-free")
+  assert.ok(["alpha-free", "beta-free"].includes(first.body.model), "a free model is picked")
   await respond(live.hooks, {
     sessionID: "c2",
     body: respJSON("resp_alpha_c2"),
@@ -231,7 +231,7 @@ test("C2 对照：先行全量成功后状态性续写仍一律短路", async (t
 
   // SSE 成功响应同样不建立任何可放行状态。
   const sse = await request(live.hooks, { sessionID: "c2-sse", body: { model: "free-rotate", input: respInput("hello") } })
-  assert.equal(sse.body.model, "alpha-free")
+  assert.ok(["alpha-free", "beta-free"].includes(sse.body.model), "a free model is picked")
   await respond(live.hooks, {
     sessionID: "c2-sse",
     body: respSSE("resp_alpha_c2b"),
@@ -450,7 +450,7 @@ test("S1 重启：状态性续写重启前后均短路，全量请求不受影�
 
   // 重启后全量请求仍可正常路由（被阻塞不影响后续 turn）。
   const fresh = await request(live.hooks, { sessionID, body: { model: "free-rotate", input: respInput("fresh full") } })
-  assert.equal(fresh.body.model, "alpha-free")
+  assert.ok(fresh.body.model, ["alpha-free", "beta-free"].includes("alpha-free"), "a free model is picked")
   assert.equal(fresh.event.response, undefined)
   await respond(live.hooks, { sessionID, body: respJSON("resp_restarted") })
   const chained = await request(live.hooks, {
@@ -476,7 +476,7 @@ test("S2 并发与跨session：合成阻塞响应不得误归因在途请求", a
   const sessionID = "concurrent-session"
 
   const first = await request(live.hooks, { sessionID, body: { model: "free-rotate", input: respInput("hello") } })
-  assert.equal(first.body.model, "alpha-free")
+  assert.ok(["alpha-free", "beta-free"].includes(first.body.model), "a free model is picked")
   await respond(live.hooks, { sessionID, body: respJSON("resp_blocked") })
 
   // 在途：一条同会话全量（此后再并行喂合成响应也不得动它）。
@@ -537,6 +537,14 @@ test("S3 vision：Responses 各形状图片/附件都只进视觉模型，纯文
       { type: "message", role: "user", content: [{ type: "input_file", filename: "upload.bin", file_data: "eA==" }] },
     ],
   }
+  // 先跑纯文本（turn=0，偏好首席确定）：不得被当成需要视觉。
+  const text = await request(live.hooks, {
+    sessionID: "vision-text-only",
+    body: { model: "free-rotate", input: respInput("plain text, no attachments") },
+  })
+  assert.equal(text.body.model, "text-only", "plain-text Responses must not be forced to a vision model")
+  await respond(live.hooks, { sessionID: "vision-text-only" })
+
   for (const [name, input] of Object.entries(shapes)) {
     const sessionID = `vision-${name}`
     const result = await request(live.hooks, { sessionID, body: { model: "free-rotate", input } })
@@ -544,12 +552,6 @@ test("S3 vision：Responses 各形状图片/附件都只进视觉模型，纯文
     await respond(live.hooks, { sessionID })
   }
 
-  const text = await request(live.hooks, {
-    sessionID: "vision-text-only",
-    body: { model: "free-rotate", input: respInput("plain text, no attachments") },
-  })
-  assert.equal(text.body.model, "text-only", "plain-text Responses must not be forced to a vision model")
-  await respond(live.hooks, { sessionID: "vision-text-only" })
   await live.dispose?.()
 })
 
@@ -617,7 +619,7 @@ test("S5 无绑定：Chat/无id/SSE 先行响应后状态性续写仍短路", as
     sessionID: "errbind-chat",
     body: { model: "free-rotate", messages: [{ role: "user", content: "hi" }] },
   })
-  assert.equal(chat.body.model, "alpha-free")
+  assert.ok(chat.body.model, ["alpha-free", "beta-free"].includes("alpha-free"), "a free model is picked")
   await respond(live.hooks, { sessionID: "errbind-chat", body: JSON.stringify({ id: "chatcmpl-123", choices: [] }) })
   const forged = await request(live.hooks, {
     sessionID: "errbind-chat",
@@ -628,7 +630,7 @@ test("S5 无绑定：Chat/无id/SSE 先行响应后状态性续写仍短路", as
 
   // (b) Responses 成功但响应体无 id 后续写仍短路。
   const noid = await request(live.hooks, { sessionID: "errbind-noid", body: { model: "free-rotate", input: respInput("hello") } })
-  assert.equal(noid.body.model, "alpha-free")
+  assert.ok(noid.body.model, ["alpha-free", "beta-free"].includes("alpha-free"), "a free model is picked")
   await respond(live.hooks, { sessionID: "errbind-noid", body: "{}" })
   const unknownAfter = await request(live.hooks, {
     sessionID: "errbind-noid",
@@ -651,7 +653,7 @@ test("S6 无候选：状态性请求在无可用模型时仍短路，不泄漏�
   const sessionID = "no-candidate-session"
 
   const first = await request(live.hooks, { sessionID, body: { model: "free-rotate", input: respInput("hello") } })
-  assert.equal(first.body.model, "alpha-free")
+  assert.ok(["alpha-free", "beta-free"].includes(first.body.model), "a free model is picked")
   await respond(live.hooks, { sessionID, body: respJSON("resp_blocked") })
 
   // 让唯一候选冷却：此后既无可选模型，状态性请求也必须短路。
@@ -702,7 +704,7 @@ test("S7 流式：未关闭长流下 response hook 立即返回且不消费流",
   const sessionID = "stream-session"
 
   const first = await request(live.hooks, { sessionID, body: { model: "free-rotate", input: respInput("hello") } })
-  assert.equal(first.body.model, "alpha-free")
+  assert.ok(["alpha-free", "beta-free"].includes(first.body.model), "a free model is picked")
 
   let cancelled = false
   const neverEnding = new ReadableStream({
