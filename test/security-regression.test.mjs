@@ -809,6 +809,45 @@ test("歧义但成功的响应保留粘性（不过度轮换）", async (t) => {
   await live.dispose?.()
 })
 
+test("重试时优先最近成功的模型，而不是按环上的位置续接", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, strategy: "round-robin", prefer: ["a-free", "b-free", "c-free"] },
+    models: [model("a-free"), model("b-free"), model("c-free")],
+  })
+  const live = await env.start()
+  await request(live.hooks, { sessionID: "rot-health", requestID: "r1" })
+  await request(live.hooks, { sessionID: "rot-health", requestID: "r2" })
+  // 另一个会话成功一次，把 b-free 变成“最近成功”的健康模型。
+  const other = await request(live.hooks, { sessionID: "other", requestID: "o1" })
+  assert.equal(other.body.model, "b-free", "second session takes the next round-robin turn")
+  await respond(live.hooks, { sessionID: "other", requestID: "o1", status: 200 })
+  // 本会话的失败是歧义的：不冷却 a-free，只清粘性。
+  await respond(live.hooks, { sessionID: "rot-health", status: 429, body: "rate limited" })
+  const r4 = await request(live.hooks, { sessionID: "rot-health" })
+  assert.equal(r4.body.model, "b-free", "the retry prefers the recently successful model (positional continuation would pick c-free)")
+  await live.dispose?.()
+})
+
+test("超时/传输错误给短冷却，避免刚失败的模型立刻被再选中", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, strategy: "round-robin", prefer: ["a-free", "b-free"] },
+    models: [model("a-free"), model("b-free")],
+  })
+  const live = await env.start()
+  await request(live.hooks, { sessionID: "to", requestID: "r1" })
+  await live.hooks.retry({
+    sessionID: "to",
+    kind: "primary",
+    attempt: 1,
+    model: { providerID: "opencode", id: "free-rotate" },
+    error: { type: "timeout" },
+  })
+  const file = path.join(env.stateDir, "free-rotate.cooldowns.json")
+  const cooled = readCooldowns(file)
+  assert.equal(cooled.has("a-free"), true, "a timed-out model gets a short cooldown")
+  await live.dispose?.()
+})
+
 test("带请求 id 的响应不能命中已成功的记录（includeOk=false）", async (t) => {
   const env = isolate(t, {
     config: { explore: 0, prefer: ["alpha-free", "vision-free"] },

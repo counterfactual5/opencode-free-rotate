@@ -1162,20 +1162,26 @@ export default {
           picked = { model: healthyList[turnNo % healthyList.length], why: "first" }
           log(`ROUND_ROBIN turn=${turnNo} -> ${picked.model.id}`)
         } else {
-          // 重试：从上一个模型的下一个继续；优先非失败档，实在没有再碰失败档。
+          // 重试：优先“最近成功”的候选（宿主最多只重试 5 次，每次都要打在
+          // 最可能有额度的模型上）；没有健康候选时从上一个模型的下一个继续，
+          // 优先非失败档，实在没有再碰失败档。
           const prev = lastModel.get(sessionID)?.model
+          const candidates = okRing.filter((m) => m.id !== prev)
+          const healthiest = candidates.find((m) => group(m) === 0)
           const at = ring.findIndex((m) => m.id === prev)
-          let nextHealthy
+          let nextHealthy = healthiest
+          let firstDemoted
           // d < ring.length：绕完整圈会回到 prev 自己，必须排除。
-          for (let d = 1; at >= 0 && d < ring.length; d++) {
+          for (let d = 1; !nextHealthy && at >= 0 && d < ring.length; d++) {
             const candidate = ring[(at + d) % ring.length]
-            if (!okSet.has(candidate)) continue
+            if (!okSet.has(candidate) || candidate.id === prev) continue
             if (group(candidate) !== 2) {
               nextHealthy = candidate
               break
             }
-            nextHealthy ??= candidate
+            firstDemoted ??= candidate
           }
+          nextHealthy ??= firstDemoted
           if (!nextHealthy) {
             // 兜底也不能回到刚失败的模型：先找别的候选，只有别无选择才用它。
             const others = okRing.filter((m) => m.id !== prev)
@@ -1526,6 +1532,10 @@ export default {
             setCooldown(rec.model, until, freeLimit ? "FreeUsageLimit" : "rate-limit")
           } else if (status >= 500) {
             setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `http-${status}`)
+          } else if (status === 0 && /timeout|transport/i.test(e.type ?? "")) {
+            // 超时/传输错误没有状态码：给短冷却，避免刚失败的模型立刻被再选中
+            // （与 408 的处理对齐：短冷却既不无限重试，也不长期逐出）。
+            setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, "request-timeout")
           } else if (unavailable && !rec.unavailable) {
             setCooldown(rec.model, Date.now() + cfg.unavailableCooldownMs, "model-unavailable", rec.at)
           }

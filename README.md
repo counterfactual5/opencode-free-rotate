@@ -149,9 +149,10 @@ global OpenCode config directory (`~/.config/opencode/free-rotate.json`):
 
 Any other value falls back to `round-robin`. A session keeps its model until
 that model fails or is demoted; image and context requirements are enforced,
-and cooling models are skipped. After a failure the retry continues from the
-next model on the ring under `round-robin`; under `prefer` the retry goes to
-the highest-ranked available model again — there is no ring continuation under
+and cooling models are skipped. After a failure the retry prefers the most
+recently successful candidate; otherwise it continues from the next model on
+the ring under `round-robin`. Under `prefer` the retry goes to the
+highest-ranked available model again — there is no ring continuation under
 `prefer`.
 
 The round-robin counter lives in `free-rotate.round-robin.json` under the state
