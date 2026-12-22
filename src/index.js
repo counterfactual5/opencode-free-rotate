@@ -1396,6 +1396,9 @@ export default {
             const live = (pending.get(key) ?? []).filter((r) => !r.done)
             if (live.length) pending.set(key, live)
             else pending.delete(key)
+            // 歧义失败无法归咎到具体模型，不冷却；但也不能把会话粘在刚失败的
+            // 模型上反复重试：清掉粘性，下一次请求从失败模型的下一个续接。
+            if (!event.response?.ok) sticky.delete(event.sessionID)
             log(`RESPONSE_AMBIGUOUS kind=${event.kind}; multiple in-flight requests, not cooling any model`)
           }
           return
@@ -1499,6 +1502,9 @@ export default {
           const live = (pending.get(key) ?? []).filter((r) => !r.done)
           if (live.length) pending.set(key, live)
           else pending.delete(key)
+          // 重试事件本身就意味着一次失败：不冷却（归因不明），但清掉粘性，
+          // 下一次请求从失败模型的下一个续接，而不是粘在同一个模型上。
+          sticky.delete(event.sessionID)
         }
         const unsupportedParams = status === 400 ? parseUnsupportedParams(e.message) : []
         const unsupported = status === 400 && !!rec && (unsupportedParams.length > 0 || !!rec.unsupported)

@@ -757,6 +757,58 @@ test("ambiguous retry 保留在途记录，后续带请求 id 的失败仍能归
   await live.dispose?.()
 })
 
+test("歧义失败响应：不冷却，但清掉粘性，下一次请求轮换到下一个模型", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, strategy: "round-robin", prefer: ["a-free", "b-free", "c-free"] },
+    models: [model("a-free"), model("b-free"), model("c-free")],
+  })
+  const live = await env.start()
+  const r1 = await request(live.hooks, { sessionID: "amb-rot", requestID: "r1" })
+  const r2 = await request(live.hooks, { sessionID: "amb-rot", requestID: "r2" })
+  assert.deepEqual([r1.body.model, r2.body.model], ["a-free", "a-free"], "parallel requests reuse the sticky model")
+  // 两个在途记录 + 无 id 的 429 响应 → 歧义：不能冷却任何模型。
+  await respond(live.hooks, { sessionID: "amb-rot", status: 429, body: "rate limited" })
+  const file = path.join(env.stateDir, "free-rotate.cooldowns.json")
+  assert.equal(readCooldowns(file).size, 0, "ambiguous response cools nothing")
+  const r3 = await request(live.hooks, { sessionID: "amb-rot" })
+  assert.equal(r3.body.model, "b-free", "the retry continues past the failed model instead of sticking to a-free")
+  await live.dispose?.()
+})
+
+test("歧义 retry：不冷却，但清掉粘性，下一次请求从失败模型的下一个继续", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, strategy: "round-robin", prefer: ["a-free", "b-free", "c-free"] },
+    models: [model("a-free"), model("b-free"), model("c-free")],
+  })
+  const live = await env.start()
+  await request(live.hooks, { sessionID: "amb-retry", requestID: "r1" })
+  await request(live.hooks, { sessionID: "amb-retry", requestID: "r2" })
+  await live.hooks.retry({
+    sessionID: "amb-retry",
+    kind: "primary",
+    attempt: 1,
+    model: { providerID: "opencode", id: "free-rotate" },
+    error: { status: 429, type: "rate-limit" },
+  })
+  const r3 = await request(live.hooks, { sessionID: "amb-retry" })
+  assert.equal(r3.body.model, "b-free", "an ambiguous retry rotates away from the sticky model")
+  await live.dispose?.()
+})
+
+test("歧义但成功的响应保留粘性（不过度轮换）", async (t) => {
+  const env = isolate(t, {
+    config: { explore: 0, prefer: ["a-free", "b-free", "c-free"] },
+    models: [model("a-free"), model("b-free"), model("c-free")],
+  })
+  const live = await env.start()
+  await request(live.hooks, { sessionID: "amb-ok", requestID: "r1" })
+  await request(live.hooks, { sessionID: "amb-ok", requestID: "r2" })
+  await respond(live.hooks, { sessionID: "amb-ok", status: 200 })
+  const r3 = await request(live.hooks, { sessionID: "amb-ok" })
+  assert.equal(r3.body.model, "a-free", "a successful ambiguous response keeps the sticky model")
+  await live.dispose?.()
+})
+
 test("带请求 id 的响应不能命中已成功的记录（includeOk=false）", async (t) => {
   const env = isolate(t, {
     config: { explore: 0, prefer: ["alpha-free", "vision-free"] },
