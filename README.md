@@ -75,11 +75,20 @@ for the Git release and local-directory options.
   that did not carry one, and never copies other variant settings such as
   `reasoningSummary` into the request, because those are provider options
   rather than wire fields. The alias's synthetic `default` variant is never
-  remapped. A 400 that names an
-  A 400 naming an unsupported parameter removes that parameter for the model that rejected it (not for other models) and permits a bounded retry without cooling the model.
-- Retry hooks cannot bypass OpenCode's [built-in maximum attempt count](https://opencode.ai/docs/build/plugins/server/#retry-policy).
-  The host may stop before all eligible free models have been tried; no full-pool
-  traversal is guaranteed. Later plugins can also override retry decisions.
+  remapped.
+- A 400 naming an unsupported parameter removes that parameter for the model
+  that rejected it (not for other models) and permits a bounded retry of the
+  same model without cooling it.
+- With `internalRetry` enabled (default), retryable failures are handled inside
+  the `http.response` hook by re-issuing the request to the next eligible free
+  model, so the host sees only the final outcome and does not consume its own
+  retry budget. The plugin keeps trying eligible candidates until one succeeds
+  or none remain available. When `internalRetry` is disabled, or when the
+  in-process re-issue cannot be performed (network error or an aborted request),
+  the original failure is returned to the host and the host retry path applies,
+  including OpenCode's [built-in maximum attempt count](https://opencode.ai/docs/build/plugins/server/#retry-policy);
+  in that case no full-pool traversal is guaranteed. Later plugins can also
+  override retry decisions.
 - Context-aware routing estimates prompt tokens and filters models against their
   known context window plus `contextReserve`. The advertised virtual-model limits
   are not automatically refreshed as the free pool or cooldowns change; see
@@ -95,6 +104,60 @@ for the Git release and local-directory options.
   truncated, so it cannot grow unbounded.
 - Tested offline in isolated environments (unit/integration checks, no real
   inference).
+
+## Internal retry
+
+When a model answers with a retryable failure, the plugin can re-issue the
+request to the next free model inside the `http.response` hook. The host sees
+only the final outcome: a successful response, or a plugin-synthesized
+`free_rotate_no_free_model` error that includes the earliest recovery time when
+no candidate can serve the request. This avoids the host's built-in retry loop
+(the initial attempt plus 10 retries and the "Attempt N - Retrying" UI).
+
+**Triggers** (the plugin tries another model):
+
+- HTTP 429.
+- Any status code whose response body matches the FreeUsageLimit text.
+- 5xx responses.
+- 408 (request timeout).
+- 400/410 responses classified as model-unavailable.
+
+**Does not trigger** (the original response is handed back unchanged, except the
+unsupported-parameter case noted below):
+
+- Context overflow, which is handed to the host for its own compaction/recovery.
+- Unsupported-parameter 400: the named parameter is stripped for that model and
+  the same model is retried, as before.
+- Other 4xx responses.
+- Ambiguous responses that cannot be attributed safely.
+- Responses already synthesized by this plugin.
+
+**Choosing the next model.** Selection uses the same rules as existing retry:
+health-ordered candidates, context-window and image constraints (image remains
+fail-closed), cooling models skipped, and title requests do not consume a turn
+or pin the session. On success, stickiness follows the model that actually
+served the request. Cooldown and fallback rules are unchanged.
+
+**Safety.** The re-issue reuses the host request's headers (including
+authentication) as an in-memory `Headers` copy only. Headers are passed through
+`fetch` in memory and are never written to logs or state files; as defence in
+depth, every log line passes through `redactSecrets()` before it reaches disk,
+so even a stray header value would be redacted. The original request URL is
+reused as-is, redirects are refused (`redirect: "error"`: a redirect makes the
+re-issue fail and the original response is returned unchanged), and the
+original request's abort signal is honored. The request is made with the host
+runtime's `globalThis.fetch` and only affects the `opencode` provider.
+
+**Fallback.** If the in-process `fetch` throws a network error, or the request
+was already aborted, the plugin returns the original failed response to the
+host unchanged. This preserves the host retry path as a safety net, including
+cases where a streaming response fails only after it has started. The same
+applies when no candidate can fit the request (an overflow candidate): the
+oversized request is never re-issued to a model whose window cannot hold it;
+that hand-off to the host's compaction stays with the host.
+
+**Configuration.** `internalRetry` (boolean, default `true`) enables or disables
+in-process re-issue. Set it to `false` to keep v0.4.x behavior.
 
 ## Reasoning tiers
 

@@ -24,6 +24,11 @@ for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) {
 process.env.HOME = path.join(os.tmpdir(), "free-rotate-rr-fileguard", "home")
 fs.mkdirSync(process.env.HOME, { recursive: true })
 
+// 内部重试（v0.5.0）在测试里默认走"网络错误回退"：桩抛错 → 插件把原响应原样交回，
+// 行为与 v0.4.x 一致；同时杜绝任何真实网络请求。
+globalThis.fetch = async () => { throw new TypeError("fetch failed") }
+
+
 const model = (id, extra = {}) => ({
   id,
   providerID: "opencode",
@@ -610,6 +615,7 @@ test("重试续接从失败模型的下一个继续，与轮询计数兜底给�
   assert.equal(turn(env), 1)
 
   const retry = await request(live.hooks, { sessionID: "cont" })
+  console.log("LOG:\n" + fs.readFileSync(path.join(env.stateDir, "free-rotate.log"), "utf8"))
   assert.equal(retry.body.model, "c-free", "continuation must follow the ring, not the counter fallback (a-free)")
   assert.equal(turn(env), 1, "a continuation must not consume a turn")
   await live.dispose?.()

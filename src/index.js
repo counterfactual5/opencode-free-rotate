@@ -19,6 +19,9 @@ const DEFAULTS = {
   contextReserve: 32_000,
   catalogTtlMs: 60_000,
   prefer: [],
+  // 内部重试：可重试失败在 http.response 钩子内换下一个免费模型重发，
+  // 宿主只看到最终结果（详见 README "Internal retry"）。
+  internalRetry: true,
   exclude: [],
   unavailableCooldownMs: 30 * 60_000,
 }
@@ -806,6 +809,7 @@ export default {
       retryDelayMs: userCfg.retryDelayMs ?? DEFAULTS.retryDelayMs,
       contextReserve: userCfg.contextReserve ?? DEFAULTS.contextReserve,
       catalogTtlMs: userCfg.catalogTtlMs ?? DEFAULTS.catalogTtlMs,
+      internalRetry: typeof userCfg.internalRetry === "boolean" ? userCfg.internalRetry : DEFAULTS.internalRetry,
       prefer: Array.isArray(userCfg.prefer) ? userCfg.prefer : DEFAULTS.prefer,
       exclude: Array.isArray(userCfg.exclude) ? userCfg.exclude : DEFAULTS.exclude,
       unavailableCooldownMs: typeof userCfg.unavailableCooldownMs === "number" &&
@@ -1222,6 +1226,256 @@ export default {
       log(`COOLDOWN ${model} until ${new Date(until).toISOString()} (${reason})`)
     }
 
+    // ---- 选定模型之后对请求体做的“模型专属”处理（请求钩子与内部重试共用）----
+    const applyChoice = (body, choice, models, requestedVariant, key) => {
+      // 只剥离“本次选中的模型”曾拒绝的参数：同一 session/kind 换模型时，
+      // 别的模型的请求字段必须原样保留。必须在选模型之后做。
+      const rejected = rejectedFor(key, choice.id)
+      if (rejected?.size) {
+        const removed = []
+        for (const name of rejected) {
+          if (Object.prototype.hasOwnProperty.call(body, name)) {
+            delete body[name]
+            removed.push(name)
+          }
+        }
+        if (removed.length) {
+          const rec = stripped.get(key)
+          if (rec) rec.at = Date.now()
+          log(`REQ_STRIP ${removed.join(",")} model=${choice.id}`)
+        }
+      }
+
+      // 只对显式选择的非 default 变体做映射，且只改写请求体里已有的 effort 槽位。
+      // default 是虚拟别名的人造变体：宿主机已按别名构建好请求体，这里不能动。
+      // 实测两次事故（2026-12-10）：
+      //   - 改写已有 reasoningEffort → Zen 网关对每个免费模型回 FreeUsageLimit；
+      //   - 拷贝含 reasoningSummary 的 settings → openai-responses 协议直接拒绝
+      //     "reasoningSummary: cannot be represented"。
+      // 后一条对显式变体同样成立，所以任何变体都只改 effort，不拷贝其他 settings。
+      const target = models.find((x) => x.id === choice.id)
+      const targetVariants = target?.variants ?? []
+      if (requestedVariant && requestedVariant !== "default" && targetVariants.length && body && typeof body === "object") {
+        const ids = targetVariants.map((v) => v?.id ?? v)
+        if (!ids.includes(requestedVariant)) {
+          const chosen = nearestVariant(ids, requestedVariant)
+          if (chosen) {
+            const hit = targetVariants.find((v) => (v?.id ?? v) === chosen)
+            const settings = hit?.settings && typeof hit.settings === "object" ? hit.settings : {}
+            const effort = variantEffort(settings, chosen)
+            if (effort && remapEffort(body, effort, rejected ?? new Set())) {
+              log(`VARIANT remap ${requestedVariant} -> ${chosen} (${effort}) for ${choice.id}`)
+            }
+          }
+        }
+      }
+
+      body.model = choice.id
+      for (const k of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) {
+        if (choice.output && typeof body[k] === "number" && body[k] > choice.output) body[k] = choice.output
+      }
+      // stream_options.include_usage 是 Chat Completions 专属字段：
+      // Responses 请求没有该语义（宿主 Responses builder 从不发），注入会变成
+      // 未知字段。只给 Chat 形状补；Responses 保持原样。
+      const responses = Array.isArray(body.input) || typeof body.input === "string"
+      if (!responses && body.stream && !body.stream_options) body.stream_options = { include_usage: true }
+    }
+
+    // ---- 失败分类与冷却（宿主路径与内部重试共用同一套规则）----
+    // 分类是纯函数，不做副作用；冷却由 applyCooldown 执行。
+    const classifyFailure = (status, message, retryAfterHeader) => {
+      // 只要上游明确说额度耗尽（无论返回 429、400 还是其他状态码），
+      // 一律按免费额度耗尽处理：冷却、垫底、轮换。
+      const freeLimit = /FreeUsageLimit|Free usage limit/i.test(message)
+      if (status === 429 || freeLimit) {
+        // 普通 429 用配置里的限流冷却（与 retry hook 一致），理由统一为 rate-limit。
+        const retryAfter = parseRetryAfter(retryAfterHeader)
+        return {
+          type: freeLimit ? "free-limit" : "rate-limit",
+          status,
+          until: retryAfter ?? (freeLimit ? nextUtcMidnight() : Date.now() + cfg.freeLimitCooldownMs),
+        }
+      }
+      if ((status === 400 || status === 410) && classifyProviderError(message) === "model-unavailable") return { type: "unavailable", status }
+      const params = status === 400 ? parseUnsupportedParams(message) : []
+      if (status === 400 && params.length) return { type: "unsupported", status, params }
+      if (status === 400 && isContextOverflow(message)) return { type: "overflow", status }
+      if (status >= 500) return { type: "server", status }
+      if (status === 408) return { type: "timeout", status }
+      return { type: "client", status }
+    }
+    const COOLING_TYPES = ["free-limit", "rate-limit", "unavailable", "server", "timeout"]
+    const applyCooldown = (model, cls, requestStartedAt) => {
+      switch (cls.type) {
+        case "free-limit":
+          setCooldown(model, cls.until, "FreeUsageLimit")
+          break
+        case "rate-limit":
+          setCooldown(model, cls.until, "rate-limit")
+          break
+        case "unavailable":
+          // 上游明确该模型不可用/已下线（400 unavailable、410 deprecated）：隔离一段时间。
+          setCooldown(model, Date.now() + cfg.unavailableCooldownMs, "model-unavailable", requestStartedAt)
+          break
+        case "server":
+          setCooldown(model, Date.now() + cfg.shortCooldownMs, `http-${cls.status}`)
+          break
+        case "timeout":
+          // 请求超时：短冷却，与 retry hook 的 408 处理完全一致。
+          setCooldown(model, Date.now() + cfg.shortCooldownMs, "request-timeout")
+          break
+      }
+    }
+    const pushPending = (key, rec) => {
+      const list = pending.get(key) ?? []
+      if (!list.includes(rec)) list.push(rec)
+      pending.set(key, list)
+    }
+    // 宿主路径：按原规则处理一次失败（内部重试关闭、不可内部重试、或内部重试回退时）。
+    const handleHostPath = (event, rec, cls, key, cooled = false) => {
+      if (COOLING_TYPES.includes(cls.type)) {
+        if (!cooled) applyCooldown(rec.model, cls, rec.at)
+        if (cls.type === "unavailable") {
+          // 保留归因给 retry，以便有限重试到下一个免费模型；普通 400 不冷却也不重试。
+          rec.done = false
+          rec.ok = true
+          rec.unavailable = true
+          rec.template = null
+          pushPending(key, rec)
+        }
+        return
+      }
+      if (cls.type === "unsupported") {
+        // 上游拒绝某个请求参数（例如 reasoningEffort）：模型本身可用，不冷却。
+        // 记录待剥离参数并保留归因记录，让下一次重试的请求钩子删掉它们。
+        rememberStripped(key, cls.params, rec.model)
+        rec.done = false
+        rec.ok = true
+        rec.unsupported = true
+        rec.stripParams = cls.params
+        rec.template = null
+        pushPending(key, rec)
+        log(`RESPONSE_UNSUPPORTED_PARAM ${cls.params.join(",")} model=${rec.model}; will strip and retry (no cooldown)`)
+        return
+      }
+      if (cls.type === "overflow") {
+        // Prompt too long: the model is fine. Leave it eligible and clear the
+        // sticky choice so the host's compaction + retry can pick again.
+        log(`RESPONSE_CONTEXT_OVERFLOW model=${rec.model}; no cooldown, host compaction handles it`)
+        if (sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
+        return
+      }
+      // 4xx 客户端错误（如格式不兼容该模型）：清除 sticky 换下一个模型尝试，但不加入长期冷却。
+      log(`RESPONSE_CLIENT_ERROR status=${cls.status} model=${rec.model}; clearing sticky to try next model`)
+      if (sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
+    }
+
+    // ---- 内部重试：在 http.response 钩子内换下一个免费模型重发 ----
+    // 可内部重试的失败类型；其余（溢出、参数不支持、其他 4xx）交给宿主路径。
+    const INTERNAL_RETRY_TYPES = new Set(COOLING_TYPES)
+    // 返回 true：event.response 已被替换（成功，或候选耗尽时的合成错误）。
+    // 返回 false：无法内部重试（网络错误/已中止），调用方把宿主原本收到的响应原样交回。
+    // 失败模型的冷却由调用方先行执行，这里只负责换模型。
+    const retryInternally = async (event, rec, first, key) => {
+      const template = rec.template
+      rec.template = null
+      const { kind, sessionID } = event
+      let from = rec.model
+      // pick() 会把选中的模型记进 lastModel；若内部重试因网络错误回退，宿主路径必须
+      // 像什么都没发生一样从原模型续接，不能跳过一个从未真正尝试过的模型。
+      const prevLast = lastModel.get(sessionID)
+      const restoreLast = () => {
+        if (prevLast) lastModel.set(sessionID, prevLast)
+        else lastModel.delete(sessionID)
+      }
+      const models = await getFreeModels()
+      for (let i = 0; i < models.length; i++) {
+        if (template.signal?.aborted) {
+          log(`INTERNAL_RETRY_FALLBACK reason=abort`)
+          restoreLast()
+          return false
+        }
+        refreshCooldowns(Date.now())
+        const choice = pick(models, sessionID, template.hasImage, template.need, kind)
+        if (!choice) break
+        if (choice.overflow) {
+          // 没有装得下的候选：溢出是宿主"故意发出去触发压缩"的交接路径，
+          // 不在内部重试；恢复 lastModel，把原响应原样交回宿主。
+          restoreLast()
+          log(`INTERNAL_RETRY_FALLBACK reason=overflow`)
+          return false
+        }
+        let body
+        try {
+          body = JSON.parse(template.bodyText)
+        } catch {
+          break
+        }
+        applyChoice(body, choice, models, template.requestedVariant, key)
+        const headers = new Headers(template.headers)
+        headers.delete("content-length")
+        headers.delete("content-encoding")
+        let next
+        try {
+          // 头只在内存里过这一次 fetch；原 URL 原样复用，禁止跟随重定向，沿用原请求的中止信号。
+          next = await globalThis.fetch(template.url, {
+            method: template.method,
+            headers,
+            body: JSON.stringify(body),
+            signal: template.signal,
+            redirect: "error",
+          })
+        } catch {
+          log(`INTERNAL_RETRY_FALLBACK reason=${template.signal?.aborted ? "abort" : "network"}`)
+          restoreLast()
+          return false
+        }
+        if (next.ok) {
+          noteSuccess(choice.id)
+          try {
+            clearUnavailableHistory(cooldownFile, choice.id, Date.now())
+          } catch (e) {
+            log(`COOLDOWN_PERSIST_ERROR ${e?.message ?? e}`)
+          }
+          // 成功后粘性跟随真正服务的模型；标题请求不写粘性、不占轮询号。
+          if (kind !== "title") {
+            sticky.set(sessionID, { model: choice.id, at: Date.now() })
+            lastModel.set(sessionID, { model: choice.id, at: Date.now() })
+          }
+          log(`INTERNAL_RETRY_OK kind=${kind} from=${from} to=${choice.id}`)
+          event.response = next
+          return true
+        }
+        let text = ""
+        try {
+          text = await next.clone().text()
+        } catch {}
+        const cls = classifyFailure(next.status, text, next.headers.get("retry-after"))
+        log(`INTERNAL_RETRY kind=${kind} from=${from} to=${choice.id} reason=${cls.type} status=${cls.status}`)
+        if (!INTERNAL_RETRY_TYPES.has(cls.type)) {
+          // 下一个模型返回了不可内部重试的结果（溢出/参数不支持/其他 4xx）：
+          // 交给宿主路径按原规则处理（压缩、剥离后重试同一模型、或直接失败）。
+          const rec2 = { model: choice.id, reqId: null, done: false, ok: false, at: Date.now(), template: null }
+          if (kind !== "title") {
+            sticky.set(sessionID, { model: choice.id, at: Date.now() })
+            lastModel.set(sessionID, { model: choice.id, at: Date.now() })
+          }
+          handleHostPath(event, rec2, cls, key)
+          event.response = next
+          return true
+        }
+        applyCooldown(choice.id, cls, Date.now())
+        if (kind !== "title") lastModel.set(sessionID, { model: choice.id, at: Date.now() })
+        from = choice.id
+      }
+      // 候选耗尽：合成明确错误（含最早恢复时间）；宿主对合成失败不重试。
+      const now = Date.now()
+      const summary = summarizePool(models, cooldown, now)
+      log(`INTERNAL_RETRY_EXHAUSTED kind=${kind} free=${summary.total} cooling=${summary.cooling.length} earliest=${summary.earliest ?? "-"}`)
+      event.response = noFreeModelResponse(noFreeModelMessage(summary, { kind, now }), summary.earliest)
+      return true
+    }
+
     log(
       `loaded: catalog=runtime(ctx.model.list) prefer=${cfg.prefer.length} exclude=${cfg.exclude.length} cooldown={persisted:${cooldown.size}}`,
     )
@@ -1295,57 +1549,10 @@ export default {
           log(`OVERFLOW need=${need} -> ${choice.id} (window=${choice.context}); rely on host compaction and one retry`)
         }
 
-        // 只剥离“本次选中的模型”曾拒绝的参数：同一 session/kind 换模型时，
-        // 别的模型的请求字段必须原样保留。必须在选模型之后做。
-        const rejected = rejectedFor(key, choice.id)
-        if (rejected?.size) {
-          const removed = []
-          for (const name of rejected) {
-            if (Object.prototype.hasOwnProperty.call(body, name)) {
-              delete body[name]
-              removed.push(name)
-            }
-          }
-          if (removed.length) {
-            const rec = stripped.get(key)
-            if (rec) rec.at = now
-            log(`REQ_STRIP ${removed.join(",")} model=${choice.id}`)
-          }
-        }
-
-        // 只对显式选择的非 default 变体做映射，且只改写请求体里已有的 effort 槽位。
-        // default 是虚拟别名的人造变体：宿主机已按别名构建好请求体，这里不能动。
-        // 实测两次事故（2026-12-10）：
-        //   - 改写已有 reasoningEffort → Zen 网关对每个免费模型回 FreeUsageLimit；
-        //   - 拷贝含 reasoningSummary 的 settings → openai-responses 协议直接拒绝
-        //     "reasoningSummary: cannot be represented"。
-        // 后一条对显式变体同样成立，所以任何变体都只改 effort，不拷贝其他 settings。
-        const target = models.find((x) => x.id === choice.id)
-        const targetVariants = target?.variants ?? []
-        const requestedVariant = event.model?.variant
-        if (requestedVariant && requestedVariant !== "default" && targetVariants.length && body && typeof body === "object") {
-          const ids = targetVariants.map((v) => v?.id ?? v)
-          if (!ids.includes(requestedVariant)) {
-            const chosen = nearestVariant(ids, requestedVariant)
-            if (chosen) {
-              const hit = targetVariants.find((v) => (v?.id ?? v) === chosen)
-              const settings = hit?.settings && typeof hit.settings === "object" ? hit.settings : {}
-              const effort = variantEffort(settings, chosen)
-              if (effort && remapEffort(body, effort, rejected ?? new Set())) {
-                log(`VARIANT remap ${requestedVariant} -> ${chosen} (${effort}) for ${choice.id}`)
-              }
-            }
-          }
-        }
-
-        body.model = choice.id
-        for (const k of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) {
-          if (choice.output && typeof body[k] === "number" && body[k] > choice.output) body[k] = choice.output
-        }
-        // stream_options.include_usage 是 Chat Completions 专属字段：
-        // Responses 请求没有该语义（宿主 Responses builder 从不发），注入会变成
-        // 未知字段。只给 Chat 形状补；Responses 保持原样。
-        if (!isResponses && body.stream && !body.stream_options) body.stream_options = { include_usage: true }
+        // 模板保存宿主的原始请求体（选模型之前、未剥离任何参数）：内部重试换模型时
+        // 从同一份原始体出发，发给 B 的参数与 B 在请求钩子里本应得到的完全一致。
+        const templateText = JSON.stringify(body)
+        applyChoice(body, choice, models, event.model?.variant, key)
 
         const headers = new Headers(req.headers)
         headers.delete("content-length")
@@ -1361,6 +1568,18 @@ export default {
           done: false,
           ok: false,
           at: Date.now(),
+          // 内部重试模板：url/method 原样；headers 是已去掉 content-length/encoding 的
+          // 副本，只在内存里过一次 fetch，绝不写日志或状态文件；请求结束即释放。
+          template: {
+            url: req.url,
+            method: req.method,
+            headers: new Headers(headers),
+            bodyText: templateText,
+            need,
+            hasImage,
+            requestedVariant: event.model?.variant ?? null,
+            signal: req.signal,
+          },
         })
         pending.set(key, list)
         // 标题请求不 pin：它不能改变后续主请求的粘性或轮询位置。
@@ -1406,6 +1625,7 @@ export default {
           }
           rec.ok = true
           rec.at = Date.now()
+          rec.template = null // 成功后不再需要请求模板，释放内存（带图时可达数 MB）
           // 不读响应体：流式响应在此不得被 clone().text() 阻塞或无界缓冲。
           // 保留一小段成功窗口：流内错误仍会走 retry hook 记录冷却；随后由 sweep 释放。
           return
@@ -1417,57 +1637,21 @@ export default {
         let message = ""
         // 额度耗尽的文本可能落在任何非 2xx 状态上（实测 400/403/429 都有）；
         // 2xx 的流式响应绝不 clone，避免阻塞或无界缓冲。
-        if (!res.ok) {
-          try {
-            message = await res.clone().text()
-          } catch {}
+        try {
+          message = await res.clone().text()
+        } catch {}
+        const cls = classifyFailure(res.status, message, res.headers.get("retry-after"))
+        if (cfg.internalRetry && rec.template && INTERNAL_RETRY_TYPES.has(cls.type)) {
+          // 内部重试：先按宿主路径同样的规则冷却失败的模型，再在钩子内换下一个
+          // 免费模型重发。宿主只看到最终结果，不消耗它的重试预算。
+          applyCooldown(rec.model, cls, rec.at)
+          const handled = await retryInternally(event, rec, cls, key)
+          if (handled) return
+          // 网络错误/已中止：原响应原样交回，补齐宿主路径的剩余处理（不重复冷却）。
+          handleHostPath(event, rec, cls, key, true)
+          return
         }
-        const retryAfter = parseRetryAfter(res.headers.get("retry-after"))
-        const unsupportedParams = res.status === 400 ? parseUnsupportedParams(message) : []
-        // 只要上游明确说额度耗尽（无论返回 429、400 还是其他状态码），
-        // 一律按免费额度耗尽处理：冷却、垫底、轮换。
-        const freeLimit = /FreeUsageLimit|Free usage limit/i.test(message)
-        if (res.status === 429 || freeLimit) {
-          // 普通 429 用配置里的限流冷却（与 retry hook 一致），理由统一为 rate-limit。
-          const until = retryAfter ?? (freeLimit ? nextUtcMidnight() : Date.now() + cfg.freeLimitCooldownMs)
-          setCooldown(rec.model, until, freeLimit ? "FreeUsageLimit" : "rate-limit")
-        } else if ((res.status === 400 || res.status === 410) && classifyProviderError(message) === "model-unavailable") {
-          // 上游明确该模型不可用/已下线（400 unavailable、410 deprecated）：隔离一段时间，
-          // 并保留归因给 retry，以便有限重试到下一个免费模型；普通 400 不冷却也不重试。
-          setCooldown(rec.model, Date.now() + cfg.unavailableCooldownMs, "model-unavailable", rec.at)
-          rec.done = false
-          rec.ok = true
-          rec.unavailable = true
-          const list = pending.get(key) ?? []
-          list.push(rec)
-          pending.set(key, list)
-        } else if (res.status === 400 && unsupportedParams.length) {
-          // 上游拒绝某个请求参数（例如 reasoningEffort）：模型本身可用，不冷却。
-          // 记录待剥离参数并保留归因记录，让下一次重试的请求钩子删掉它们。
-          rememberStripped(key, unsupportedParams, rec.model)
-          rec.done = false
-          rec.ok = true
-          rec.unsupported = true
-          rec.stripParams = unsupportedParams
-          const list = pending.get(key) ?? []
-          if (!list.includes(rec)) list.push(rec)
-          pending.set(key, list)
-          log(`RESPONSE_UNSUPPORTED_PARAM ${unsupportedParams.join(",")} model=${rec.model}; will strip and retry (no cooldown)`)
-        } else if (res.status === 400 && isContextOverflow(message)) {
-          // Prompt too long: the model is fine. Leave it eligible and clear the
-          // sticky choice so the host's compaction + retry can pick again.
-          log(`RESPONSE_CONTEXT_OVERFLOW model=${rec.model}; no cooldown, host compaction handles it`)
-          if (sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
-        } else if (res.status >= 500) {
-          setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `http-${res.status}`)
-        } else if (res.status === 408) {
-          // 请求超时：短冷却，与 retry hook 的 408 处理完全一致。
-          setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, "request-timeout")
-        } else {
-          // 4xx 客户端错误（如格式不兼容该模型）：清除 sticky 换下一个模型尝试，但不加入长期冷却。
-          log(`RESPONSE_CLIENT_ERROR status=${res.status} model=${rec.model}; clearing sticky to try next model`)
-          if (sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
-        }
+        handleHostPath(event, rec, cls, key)
       },
       { providerID: "opencode" },
     )

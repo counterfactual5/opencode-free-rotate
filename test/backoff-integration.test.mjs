@@ -14,6 +14,10 @@ for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) {
 process.env.HOME = path.join(os.tmpdir(), "free-rotate-backoff-int-fileguard", "home")
 fs.mkdirSync(process.env.HOME, { recursive: true })
 
+// 内部重试（v0.5.0）在测试里默认走"网络错误回退"：桩抛错 → 插件把原响应原样交回，
+// 行为与 v0.4.x 一致；同时杜绝任何真实网络请求。
+globalThis.fetch = async () => { throw new TypeError("fetch failed") }
+
 test('mock hook lifecycle: unavailable, concurrent responses, restart, retry and success reset', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rotate-hook-integration-'))
   const oldEnv = { HOME: process.env.HOME, XDG_STATE_HOME: process.env.XDG_STATE_HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME }
@@ -30,7 +34,8 @@ test('mock hook lifecycle: unavailable, concurrent responses, restart, retry and
   })
   const project = path.join(root, 'project')
   fs.mkdirSync(path.join(project, '.opencode'), { recursive: true })
-  fs.writeFileSync(path.join(project, '.opencode', 'free-rotate.json'), JSON.stringify({ strategy: 'prefer', unavailableCooldownMs: 1000, explore: 0, retryDelayMs: 7 }))
+  // 本文件验证宿主重试路径下的不可用退避：显式关闭内部重试，保留 v0.4.x 的宿主重试语义。
+  fs.writeFileSync(path.join(project, '.opencode', 'free-rotate.json'), JSON.stringify({ unavailableCooldownMs: 1000, retryDelayMs: 7, internalRetry: false }))
   const state = path.join(root, 'state', 'opencode', 'free-rotate', 'free-rotate.cooldowns.json')
   const model = id => ({ id, providerID: 'opencode', enabled: true, status: 'active', cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }], limit: { context: 100000, output: 1000 }, capabilities: { input: ['text'] } })
   // 池子可在阶段间收窄：需要验证“冷却到期后再试 alpha”时只留 alpha。

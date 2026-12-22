@@ -14,6 +14,10 @@ for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]) {
 process.env.HOME = path.join(os.tmpdir(), "free-rotate-context-boundary-fileguard", "home")
 fs.mkdirSync(process.env.HOME, { recursive: true })
 
+// 内部重试（v0.5.0）在测试里默认走"网络错误回退"：桩抛错 → 插件把原响应原样交回，
+// 行为与 v0.4.x 一致；同时杜绝任何真实网络请求。
+globalThis.fetch = async () => { throw new TypeError("fetch failed") }
+
 test('estimates structured calls and results once, including nested arguments', () => {
   const calls = [{ id: 'call_1', type: 'function', function: { name: 'execute', arguments: JSON.stringify({ command: 'x'.repeat(4000) }) } }]
   assert.equal(estimateTokens([{ role: 'assistant', content: null, tool_calls: calls }]), countTokens(JSON.stringify(calls)))

@@ -1,8 +1,37 @@
 # TODO
 
-## v0.4.6（与其他改动攒批发布，已定稿的设计）
+## v0.5.0 已实现（待发布）
 
-### 媒体感知路由（pdf / video / audio）
+- **内部重试**（`internalRetry`，默认开）：可重试失败（429 / 任意状态码的
+  FreeUsageLimit 文本 / 5xx / 408 / 400-410 模型不可用）在 `http.response`
+  钩子内换下一个免费模型重发，宿主只看到最终结果（成功，或候选耗尽时带最早
+  恢复时间的合成错误），不再进入宿主的重试循环。不触发：溢出（交宿主压缩）、
+  不支持的参数（剥离后重试同一模型）、其余 4xx、歧义、合成响应。
+  回退：内部 fetch 网络错误 / 已中止 / 没有装得下的候选 → 原响应原样交回，
+  并恢复 `lastModel`，宿主路径像什么都没发生一样续接。
+  安全：请求头只作内存副本过一次 fetch，原 URL、`redirect: "error"`、沿用中止
+  信号；日志经 `redactSecrets` 脱敏（有测试锁定）。
+- 歧义失败后清掉粘性，下一次请求轮换到下一个模型；歧义成功保留粘性。
+- 重试时优先最近成功的模型。宿主硬编码首发 + 10 次重试（Effect Activity
+  调度器 `attempt <= 10`，本机 2.x 实测，不可配置）；内部重试绕开了这个上限。
+- 超时/传输错误（无状态码）给短冷却，避免刚失败的模型被立刻再选中。
+- 垫底时长 6 小时 → 2 小时（测试锁定 `FAIL_DEMOTE_MS === 2h`）。
+- `prefer` 策略已整体删除：只剩健康感知轮询一种策略，`prefer` 列表降为同健康
+  档内的排序提示；旧配置里的 `strategy`/`explore` 键被忽略。
+
+### 关于上游 Retry-After 的实测结论（影响后续设计）
+
+2026-12-22 21:29 subq 额度耗尽，上游 `Retry-After` 承诺 22:35 恢复；22:37 冷却
+到期立刻探测，**仍然返回 FreeUsageLimit**，又给了新的 ~65 分钟窗口。结论：
+上游的 Retry-After 是"一小时后再来问"，不是"额度恢复时间"，真实额度窗口更长
+（可能按天）。因此：
+- 冷却仍按 Retry-After（探测频率最多每窗口一次，代价小）。
+- 垫底**不**跟随上游时间（否则每小时白探一次且每次都失败）；固定 2 小时让
+  额度未恢复的模型只在别无选择时才被碰。
+- 候选改进：连续 FreeUsageLimit 时垫底按次数翻倍（类似 model-unavailable 的
+  `recordUnavailable` 退避），上限 24 小时。
+
+## 下一批：媒体感知路由（pdf / video / audio）
 
 **动机（现状缺陷）**：`partNeedsVision()` 把 PDF/视频/语音一律粗略当作"需要视觉"，
 只按 image 能力过滤。而 OpenCode 宿主对模型不支持的附件的处理是**静默降级**
@@ -77,19 +106,39 @@ video/audio 只有 mimo 一个 → 降级路径（其余 9 个 + 工具读取）
 - `capabilities.input` 里 pdf 的确切字面量（目录 API 返回 `input: [..., "pdf"]`，
   插件读运行时目录时以实际值为准）。
 
-### 已实现（待随本批发布）
+## v0.5.0 发布说明草稿（GitHub release，英文）
 
-- 歧义失败（同会话多请求在途、响应无法归因）后清掉粘性，下一次请求轮换到
-  下一个模型；歧义成功保留粘性。
-- 重试时优先最近成功的模型（宿主硬编码最多重试 5 次，`RETRY_MAX_RETRIES`）。
-- 超时/传输错误（无状态码）给短冷却，避免刚失败的模型被立刻再选中。
-- 垫底时长 6 小时 → 2 小时：实测免费额度的 Retry-After 在 61–75 分钟，
-  6 小时会让额度已恢复的模型多被压 5 小时（19:48 现场 8 个模型因此被跳过）。
-  测试锁定 `FAIL_DEMOTE_MS === 2h`。
-- `prefer` 策略已整体删除（v0.4.6 批次）：只剩健康感知轮询一种策略，
-  `prefer` 列表降为同健康档内的排序提示；旧配置里的 `strategy`/`explore`
-  键被忽略。
+### Changed
+
+- **Internal retry.** Retryable failures (429, free-limit exhaustion on any
+  status code, 5xx, 408, model-unavailable) are now handled inside the plugin by
+  re-issuing the request to the next eligible free model. The host only sees the
+  final outcome, so its retry budget (initial attempt plus 10 retries) and the
+  "attempt N" UI no longer apply to rotation. Context overflow, unsupported
+  parameters, other 4xx and ambiguous responses still follow the host path. If
+  the in-process request fails (network error, abort, no candidate fits), the
+  original response is returned unchanged. `internalRetry: false` restores the
+  previous behaviour.
+- An ambiguous failure clears the session's sticky model so the next request
+  rotates; retries prefer the most recently successful model; transport errors
+  without a status code cool the model briefly.
+- The legacy `prefer` strategy and the `strategy` / `explore` keys are removed;
+  `prefer` now only orders models inside the same health tier.
+- Health demotion shortened from 6 hours to 2.
+
+### Security
+
+- In-process re-issue reuses the host request's headers in memory only, against
+  the original URL, with redirects refused and the abort signal honored; scoped
+  to the `opencode` provider. Log lines are redacted before reaching disk.
+
+### Verification
+
+- 148 offline tests pass (15 new for internal retry); mutation checks on a copy
+  of the release confirm the tests catch a disabled loop, an ignored abort, a
+  wrong fallback, and an overflow candidate being re-issued.
+- Live gateway smoke test: （发布时填写）
 
 ## 已决定暂不做
 
-- （无）
+- 垫底跟随上游 Retry-After（见上面的实测结论，方向相反）。

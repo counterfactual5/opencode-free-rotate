@@ -18,6 +18,12 @@ the maintainer needs to decide whether to add one.
 - Image requests must never be sent to a model without confirmed image support.
 - Logs and release artifacts must not include credentials, request bodies,
   private state, user configuration, or local backups.
+- In-process re-issue of provider requests (`internalRetry`) must reuse the host
+  request's headers in memory only — never logged or persisted — against the
+  original URL with redirects refused, honoring the original abort signal,
+  scoped to the `opencode` provider, and switchable off through configuration.
+  Every log line is redacted (`redactSecrets`) before it reaches disk as
+  defence in depth.
 - Installation and removal must preserve unrelated OpenCode configuration.
 
 Catalog metadata can be stale or incorrect. These precautions cannot guarantee
