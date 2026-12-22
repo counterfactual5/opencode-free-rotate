@@ -424,7 +424,9 @@ test("轮询状态：turn 递增、损坏归零、健康记忆持久化、锁争
   fs.rmdirSync(`${file}.lock`)
 })
 
-test("失败垫底有时效：超过 6 小时的失败不再压底", async (t) => {
+test("失败垫底有时效：超过 2 小时的失败不再压底", async (t) => {
+  // 时长锁定：额度窗口实测 61–75 分钟，2 小时覆盖并留余量；改动须是有意为之。
+  assert.equal(FAIL_DEMOTE_MS, 2 * 60 * 60_000, "demotion window is two hours")
   const env = isolate(t)
   fs.mkdirSync(env.stateDir, { recursive: true })
   fs.writeFileSync(
@@ -511,8 +513,8 @@ test("只有 FreeUsageLimit/model-unavailable 写入 failAt，普通 429/5xx 只
   await request(live.hooks, { sessionID: "server" })
   await respond(live.hooks, { sessionID: "server", status: 500, body: "oops" })
   let rr = readRR(env)
-  assert.equal(rr.failAt["a-free"], undefined, "plain 429 must not demote for six hours")
-  assert.equal(rr.failAt["b-free"], undefined, "5xx must not demote for six hours")
+  assert.equal(rr.failAt["a-free"], undefined, "plain 429 must not demote")
+  assert.equal(rr.failAt["b-free"], undefined, "5xx must not demote")
   assert.equal(readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).size, 2, "both models are still cooled")
 
   const quota = await request(live.hooks, { sessionID: "quota" })

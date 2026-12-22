@@ -23,9 +23,10 @@ for the Git release and local-directory options.
   subagent, takes the next model on a health-ordered ring: recently successful
   models first (newest success first), unknown models next, models with a
   recent persistent failure last. Persistent failures — free-limit quota
-  exhaustion and "model is unavailable" — demote a model for 6 hours;
+  exhaustion and "model is unavailable" — demote a model for 2 hours;
   transient failures (plain 429, 5xx, request timeout) cool the model only and
-  do not demote it. Demotion expires after 6 hours and a successful probe
+  do not demote it. Demotion expires after 2 hours (observed free quotas
+  reset within 61–75 minutes) and a successful probe
   promotes the model again. Demoted models are used only when nothing healthier
   is available, and cooling models are always skipped. The turn counter and
   per-model health memory (last success / last failure) live in
@@ -140,7 +141,7 @@ global OpenCode config directory (`~/.config/opencode/free-rotate.json`):
 There is one strategy. Every new session takes the next model on a
 health-ordered ring: recently successful models first (newest first), unknown
 models next, models with a recent persistent failure (free-limit exhaustion or
-"model is unavailable") last for 6 hours; transient failures cool only and
+"model is unavailable") last for 2 hours; transient failures cool only and
 never demote. Demoted models are used only when nothing healthier is available.
 `prefer` orders models inside the same health tier (unlisted models last, ties
 by id) and `exclude` removes models entirely. The legacy `strategy` and

@@ -471,9 +471,11 @@ const PENDING_OK_TTL_MS = 5 * 60_000 // 成功响应后留一小段窗口，供�
 const STICKY_TTL_MS = 6 * 60 * 60_000
 const ASSIGNED_TTL_MS = 24 * 60 * 60_000
 const STRIPPED_TTL_MS = 6 * 60 * 60_000
-// 最近失败记忆的垫底时效：超过 6 小时的失败不再压底，
-// 让可能已恢复额度的模型回到正常轮询（探测到仍失败会重新垫底）。
-export const FAIL_DEMOTE_MS = 6 * 60 * 60_000
+// 最近失败记忆的垫底时效：超过 2 小时的失败不再压底，让可能已恢复额度的
+// 模型回到正常轮询（探测到仍失败会重新垫底）。实测免费额度的 Retry-After
+// 在 61–75 分钟之间，2 小时覆盖最大窗口并留余量；此前 6 小时会让额度已恢复
+// 的模型多被压 5 小时。
+export const FAIL_DEMOTE_MS = 2 * 60 * 60_000
 const MAX_TRACKED_SESSIONS = 2_000
 
 const isObject = (v) => v && typeof v === "object" && !Array.isArray(v)
@@ -997,7 +999,7 @@ export default {
       healthDirty = true
     }
     const noteFailure = (model, at = Date.now(), reason) => {
-      // 只有明确的持续性问题才压底 6 小时；普通 429/5xx/超时只冷却，不改健康环。
+      // 只有明确的持续性问题才压底 2 小时；普通 429/5xx/超时只冷却，不改健康环。
       if (reason !== "FreeUsageLimit" && reason !== "model-unavailable") return
       const prev = healthFail.get(model) ?? 0
       if (at > prev) healthFail.set(model, at)
@@ -1097,7 +1099,7 @@ export default {
       }
       // 轮询：环按“健康”排序——最近成功的在前，最近失败过的垫底，
       // 其余未知档居中；组内按模型 id，顺序不随目录返回顺序漂移。
-      // 垫底有 6 小时时效：更早的失败不再压底，额度可能已恢复。
+      // 垫底有 2 小时时效：更早的失败不再压底，额度可能已恢复。
       const group = (m) => {
         const okAt = healthOk.get(m.id) ?? 0
         const failAt = healthFail.get(m.id) ?? 0
@@ -1199,7 +1201,7 @@ export default {
 
     const setCooldown = (model, until, reason, requestStartedAt) => {
       const now = Date.now()
-      // 只有明确的持续性失败才在健康环上垫底 6 小时。
+      // 只有明确的持续性失败才在健康环上垫底 2 小时。
       noteFailure(model, now, reason)
       until = Number.isFinite(until) ? Math.min(until, now + MAX_UNAVAILABLE_MS) : now + cfg.shortCooldownMs
       try {
