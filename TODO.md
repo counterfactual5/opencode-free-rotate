@@ -62,7 +62,10 @@
   filter, skipping the note replacement, dropping the unknown-binary gate,
   reverting the PDF or image estimate, and ignoring capability in overflow are
   each caught.
-- Live smoke: （发布时填写）
+- Live smoke (2026-12-22 15:49Z, installed v0.5.1): with both pdf-capable models cooling, a
+  PDF request was degraded to a text model with the explanatory note; the agent
+  opened the file with a tool and answered with the secret code inside the PDF.
+  `MEDIA_DEGRADE` logged type and file name only.
 
 ## 已决定暂不做
 
