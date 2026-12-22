@@ -159,24 +159,27 @@ test("图片能力：pdf/video 能力不当作 vision，只有 image 才可接�
   await live.dispose?.()
 })
 
-test("图片识别：file + image/未知 mime 与未知附件保守按视觉处理", async (t) => {
+test("图片识别：file + image/未知 mime 与未知附件保守按视觉处理；音频按能力优先降级", async (t) => {
   const env = isolate(t, {
     config: { explore: 0, prefer: ["text-only", "vision-free"] },
     models: [model("text-only"), model("vision-free", { capabilities: { input: ["text", "image"] } })],
   })
   const live = await env.start()
-  const parts = [
+  const visionParts = [
     { type: "file", mime: "image/png", data: "eA==" },
     { type: "file", mime: "application/octet-stream", data: "eA==" },
     { type: "file", filename: "upload.bin", data: "eA==" },
-    { type: "input_audio", input_audio: { data: "eA==", format: "wav" } },
   ]
-  for (const [index, part] of parts.entries()) {
+  for (const [index, part] of visionParts.entries()) {
     const sessionID = `file-${index}`
     const result = await request(live.hooks, { sessionID, body: imageBody(part) })
     assert.equal(result.body.model, "vision-free", `attachment ${index} must be treated as vision`)
     await respond(live.hooks, { sessionID })
   }
+  // 音频不再是视觉硬闸门：池子里没有声明 audio 的模型时，降级发给普通模型并替换为说明。
+  const audio = await request(live.hooks, { sessionID: "file-audio", body: imageBody({ type: "input_audio", input_audio: { data: "eA==", format: "wav" } }) })
+  assert.equal(audio.body.model, "text-only", "audio degrades to any free model when none declares audio input")
+  assert.match(audio.body.messages[0].content[0].text, /does not accept audio input/, "the audio part is replaced by an actionable note")
   await live.dispose?.()
 })
 

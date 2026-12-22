@@ -24,7 +24,8 @@ test('estimates structured calls and results once, including nested arguments', 
   const result = { type: 'tool_result', tool_use_id: 'call_1', content: [{ type: 'text', text: 'y'.repeat(4000) }] }
   assert.equal(estimateTokens([{ role: 'tool', content: [result] }]), countTokens(JSON.stringify(result)))
   assert.equal(estimateTokens([{ role: 'tool', content: 'z'.repeat(4000) }]), 1000)
-  assert.equal(estimateTokens([{ content: [{ type: 'text', text: 'abcd' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,' + 'x'.repeat(40000) } }] }]), 4001)
+  // 图片估算：宿主把图片规范到最大 2000×2000（≈5333 token），常数取略高于上界。
+  assert.equal(estimateTokens([{ content: [{ type: 'text', text: 'abcd' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,' + 'x'.repeat(40000) } }] }]), 5501)
   const functionCall = { name: 'legacy', arguments: { input: 'a'.repeat(4000) } }
   assert.equal(estimateTokens([{ function_call: functionCall }]), countTokens(JSON.stringify(functionCall)))
 })
@@ -69,8 +70,8 @@ test('isolated mocked context boundaries, overflow, vision, cooldown and retry',
   assert.equal((await pick(68001)).model, 'large')
   assert.equal((await pick(168000)).model, 'large', 'exact 200k window boundary fits')
   assert.equal((await pick(168001)).model, 'large', 'overflow falls back to largest available')
-  assert.equal((await pick(64000, { image: true })).model, 'medium', 'image adds 4000 estimated tokens')
-  assert.equal((await pick(64001, { image: true })).model, 'large')
+  assert.equal((await pick(62500, { image: true })).model, 'medium', 'image adds 5500 estimated tokens')
+  assert.equal((await pick(62501, { image: true })).model, 'large')
   const overflow = await request(168001)
   await response(overflow.session, 400, 'maximum context length exceeded')
   assert.equal((await request(168001)).model, 'large', 'overflow response does not cool largest model')

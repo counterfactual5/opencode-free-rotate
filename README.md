@@ -159,6 +159,58 @@ that hand-off to the host's compaction stays with the host.
 **Configuration.** `internalRetry` (boolean, default `true`) enables or disables
 in-process re-issue. Set it to `false` to keep v0.4.x behavior.
 
+## Attachments: images, PDFs, audio, video
+
+Two different rules, because the host treats the two kinds differently.
+
+**Images and unknown binaries are a hard gate.** A request that carries an
+image (or any attachment that cannot be confirmed as text) is only ever sent
+to a model whose catalog entry declares `image` input. A text-only model would
+reject the whole request, and OpenCode does not degrade images for the model,
+so the plugin never gambles: with no vision model available the request fails
+with the explicit no-free-model error.
+
+**PDF, audio and video are capability-first with a safe degradation.** The
+request goes to a model that declares the matching input type (`pdf`, `audio`,
+`video`) whenever one is available and not cooling; round-robin turns stay
+inside that capable pool. Only when no capable model is available does the
+plugin degrade: the attachment part is replaced by an explanatory note —
+`NOTE: Attachment "report.pdf" was omitted because the selected model does not
+accept pdf input. If its contents matter, open the file with the read tool or a
+shell command; otherwise tell the user it could not be read inline.` — and the
+request is sent to the next free model. The agent therefore knows a file exists
+and how to read it from disk, instead of silently answering without it. Every
+degradation is logged as `MEDIA_DEGRADE types=… to=… files=<type>:<name>`; the
+attachment payload itself is never logged.
+
+**The virtual model must declare the input types.** OpenCode decides whether
+an attachment may travel based on the *selected* model's declared capabilities —
+which is the `free-rotate` alias, before any routing happens. If the alias only
+declares `text` and `image`, OpenCode replaces a PDF with its own note
+(`ERROR: Cannot read "file.pdf" (this model does not support pdf input). Inform
+the user.`) before the plugin ever sees the request, and no free model receives
+the file — including models that do support PDFs. Declare the types you want
+routed on the alias:
+
+```json
+"free-rotate": {
+  "capabilities": {
+    "input": ["text", "image", "pdf", "audio", "video"]
+  }
+}
+```
+
+**Estimates follow the billing driver, not the bytes.** Images use the
+normalized upper bound (the host caps images at 2000×2000 ≈ 5.3k tokens; the
+constant is 5500). PDFs are estimated per page (`/Count` parsed from the
+payload when available, otherwise ~20 KB per page) at 2500 tokens per page, so
+a 50-page document is not mistaken for a single image. Audio is ≈ bytes/512 and
+video ≈ bytes/3000 with a 4000-token floor. Estimates lean slightly high on
+purpose: over-estimating only skips a model that would have fit, while
+under-estimating causes a provider rejection and a detour through compaction.
+When nothing fits, the overflow hand-off prefers a model that declares the
+needed media type and has the widest window.
+
 ## Reasoning tiers
 
 The tiers the host exposes for the alias come from the alias entry in
@@ -263,7 +315,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.0'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.1'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 

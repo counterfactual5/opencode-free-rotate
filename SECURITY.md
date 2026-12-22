@@ -16,6 +16,10 @@ the maintainer needs to decide whether to add one.
 - Missing or ambiguous pricing must never be treated as zero.
 - Routing must not silently fall back to a paid model or subscription provider.
 - Image requests must never be sent to a model without confirmed image support.
+- Attachment degradation (`pdf`/`audio`/`video`) must replace the part with an
+  explanatory note and must never log or persist the attachment payload; the
+  log records only the media type and file name. Images and unknown binaries
+  are never degraded.
 - Logs and release artifacts must not include credentials, request bodies,
   private state, user configuration, or local backups.
 - In-process re-issue of provider requests (`internalRetry`) must reuse the host

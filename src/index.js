@@ -176,7 +176,12 @@ export function countTokens(text) {
 
 // 图片/附件按真实数量级估算：3000 字符（约 750 token）远低于实际值，会把
 // 大图请求放过小上下文窗口。取保守上限，宁可提前过滤也不超限。
-const IMAGE_TOKEN_ESTIMATE = 4_000
+// 图片估算：宿主把图片规范到最大 2000×2000，最坏 ≈ 5333 token（像素/750）；
+// 常数取略高于上界。媒体 token 的计费驱动是像素/页数/秒数，不是字节数。
+const IMAGE_TOKEN_ESTIMATE = 5_500
+const PDF_PAGE_TOKENS = 2_500
+const MEDIA_MIN_TOKENS = 4_000
+const BASE64_BYTES_PER_CHAR = 0.75
 const IMAGE_INPUT_TYPES = new Set(["image", "image_url", "input_image", "input_image_url"])
 const TEXT_INPUT_TYPES = new Set(["text", "input_text", "output_text", "tool_call", "tool_result"])
 
@@ -190,10 +195,6 @@ const partIsImage = (part) => {
   return partMime(part).startsWith("image/")
 }
 
-// 无法确认是纯文本的附件一律按需要视觉/多模态处理（fail closed）：
-// - type:"file" + image/* 或未知 mime；
-// - 音频/视频/文件引用等已知二进制字段；
-// - 未知 type 但带附件载荷。
 const partNeedsVision = (part) => {
   if (partIsImage(part)) return true
   const type = String(part?.type ?? "").toLowerCase()
@@ -207,6 +208,132 @@ const partNeedsVision = (part) => {
   return false
 }
 
+// data:image/png;base64,… → image/png
+const dataUrlMime = (s) => {
+  if (typeof s !== "string") return ""
+  const m = /^data:([^;,]+)[;,]/i.exec(s)
+  return m ? m[1].toLowerCase() : ""
+}
+// OpenAI 兼容形状：Chat 为 {type:"file", file:{filename, file_data}}，
+// Responses 为 {type:"input_file", filename, file_data}；两者都归一到这里取载荷与文件名。
+const partFile = (part) => (part && typeof part === "object" ? part.file ?? part.input_file ?? part.document ?? null : null)
+const partName = (part) => {
+  const f = partFile(part)
+  const name = part?.filename ?? part?.name ?? f?.filename ?? f?.name
+  if (typeof name === "string" && name) return name
+  const m = /([^/\\?#]+)(?:[?#].*)?$/.exec(String(f?.url ?? f?.file_id ?? part?.url ?? part?.file_id ?? ""))
+  return m ? m[1] : ""
+}
+const partMimeOf = (part) => {
+  const f = partFile(part)
+  return (
+    partMime(part) ||
+    partMime(f) ||
+    dataUrlMime(f?.file_data ?? part?.file_data) ||
+    (partName(part).toLowerCase().endsWith(".pdf") ? "application/pdf" : "")
+  )
+}
+// 部件携带的媒体类型：image / pdf / audio / video；无法确认是纯文本的其它二进制一律
+// 归为 document（按需要视觉处理，fail closed）；纯文本返回 null。
+const partMedia = (part) => {
+  if (!part || typeof part !== "object") return null
+  if (partIsImage(part)) return "image"
+  const type = String(part?.type ?? "").toLowerCase()
+  const mime = partMimeOf(part)
+  if (mime === "application/pdf" || type === "pdf") return "pdf"
+  if (mime.startsWith("audio/") || type === "input_audio" || part?.input_audio || part?.audio) return "audio"
+  if (mime.startsWith("video/") || type === "input_video" || part?.input_video || part?.video) return "video"
+  return partNeedsVision(part) ? "document" : null
+}
+// 载荷的 base64 字符数（图片 data URL、文件 file_data、音频 data 等）。
+const payloadChars = (part) => {
+  const f = partFile(part)
+  for (const v of [f?.file_data, part?.file_data, f?.data, part?.data, part?.input_audio?.data, part?.image_url?.url, part?.video?.url, f?.url]) {
+    if (typeof v === "string" && v.length > 100) return v.length
+  }
+  return 0
+}
+// 尽力从 PDF 载荷里取页数：/Count 通常在页树对象里；对象流被压缩时取不到，
+// 此时按 ~20KB/页保守折算。最多按 1000 页计（每页 ≈ 2500 token）。
+const pdfPages = (data) => {
+  let buf
+  try {
+    buf = Buffer.from(String(data ?? "").replace(/^data:[^;,]*;base64,/, ""), "base64")
+  } catch {
+    return 0
+  }
+  if (!buf.length) return 0
+  let best = 0
+  for (const text of [buf.subarray(0, 65536).toString("latin1"), buf.subarray(Math.max(0, buf.length - 65536)).toString("latin1")]) {
+    const re = /\/Count\s+(\d+)/g
+    let m
+    while ((m = re.exec(text))) best = Math.max(best, Number(m[1]))
+  }
+  if (best > 0) return Math.min(best, 1000)
+  return Math.min(Math.ceil(buf.length / 20_000), 1000)
+}
+// 按类型估算一个附件的 token：图片/未知二进制按上界常数；PDF 按页数；
+// 音频 ≈ bytes/512（128kbps × 32 token/秒），视频 ≈ bytes/3000（1.2MB/s × 300 token/秒），
+// 高码率会被高估——方向安全。估算取向取"温和偏大"：估大只是绕开一个塞得下的模型，
+// 估小才会触发供应商拒绝和压缩弯路。
+const partTokens = (part, media) => {
+  const bytes = payloadChars(part) * BASE64_BYTES_PER_CHAR
+  switch (media) {
+    case "image":
+    case "document":
+      return IMAGE_TOKEN_ESTIMATE
+    case "pdf": {
+      const f = partFile(part)
+      return Math.max(IMAGE_TOKEN_ESTIMATE, pdfPages(f?.file_data ?? part?.file_data) * PDF_PAGE_TOKENS)
+    }
+    case "audio":
+      return Math.max(MEDIA_MIN_TOKENS, Math.round(bytes / 512))
+    case "video":
+      return Math.max(MEDIA_MIN_TOKENS, Math.round(bytes / 3000))
+    default:
+      return 0
+  }
+}
+// 请求的媒体摘要：image 是硬闸门；pdf/audio/video 是"能力优先"（有支持的模型就只在
+// 它们里选，没有才降级）；document 按需要视觉处理。
+const newMedia = () => ({ image: false, pdf: 0, audio: 0, video: 0, document: 0 })
+const noteMedia = (summary, part) => {
+  const m = partMedia(part)
+  if (!m) return
+  if (m === "image") summary.image = true
+  else summary[m] = (summary[m] ?? 0) + 1
+}
+const PREFERRED_MEDIA = ["pdf", "audio", "video"]
+const mediaLabel = (media) => {
+  const labels = []
+  if (media.image) labels.push("image")
+  for (const t of PREFERRED_MEDIA) if (media[t] > 0) labels.push(t)
+  return labels.length ? labels.join(",") : "text"
+}
+// 降级说明：目标模型不支持某类附件时，把该部件替换成一条可执行的说明——模型知道
+// 有个文件读不了、该用工具去读；附件内容本身不进日志。
+const mediaNote = (name, type) =>
+  `NOTE: Attachment "${name || "attachment"}" was omitted because the selected model does not accept ${type} input. ` +
+  `If its contents matter, open the file with the read tool or a shell command; otherwise tell the user it could not be read inline.`
+// 把 body 里属于 missing 类型的附件部件替换成说明；返回被替换的 "type:name" 列表（只进日志）。
+const degradeMedia = (body, missing, isResponses) => {
+  const files = []
+  const replace = (p) => {
+    const type = partMedia(p)
+    if (!missing.includes(type)) return p
+    files.push(`${type}:${partName(p) || "?"}`)
+    return isResponses ? { type: "input_text", text: mediaNote(partName(p), type) } : { type: "text", text: mediaNote(partName(p), type) }
+  }
+  const items = isResponses ? (Array.isArray(body.input) ? body.input : []) : Array.isArray(body.messages) ? body.messages : []
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    if (!item || typeof item !== "object") continue
+    if (Array.isArray(item.content)) item.content = item.content.map((p) => (p && typeof p === "object" ? replace(p) : p))
+    else if (isResponses && missing.includes(partMedia(item))) items[i] = replace(item) // Responses 的裸 content part
+  }
+  return files
+}
+
 export function estimateTokens(messages) {
   let text = ""
   let attachmentTokens = 0
@@ -218,7 +345,7 @@ export function estimateTokens(messages) {
         if (partNeedsVision(p)) {
           // Do not count encoded attachment data as text as well as an image.
           if (typeof p.text === "string") text += p.text
-          attachmentTokens += IMAGE_TOKEN_ESTIMATE
+          attachmentTokens += partTokens(p, partMedia(p))
         } else if (p.type === "text" || p.type === "input_text" || p.type === "output_text") {
           if (typeof p.text === "string") text += p.text
         } else {
@@ -236,16 +363,6 @@ export function estimateTokens(messages) {
   return countTokens(text) + attachmentTokens
 }
 
-const messageHasImage = (messages) => {
-  if (!Array.isArray(messages)) return false
-  for (const msg of messages) {
-    const parts = Array.isArray(msg.content) ? msg.content : typeof msg.content === "string" ? [msg.content] : []
-    for (const p of parts) {
-      if (p && typeof p === "object" && partNeedsVision(p)) return true
-    }
-  }
-  return false
-}
 
 // Responses 请求（OpenAIResponses.fromRequest）：{input[], previous_response_id?}，
 // 不是 Chat 的 {messages[]}。input 项可为 message（content[]）、裸 content part、
@@ -291,13 +408,27 @@ export function estimateResponsesTokens(input) {
     if (typeof p === "string") text += p
     else if (p && typeof p === "object") {
       if (typeof p.text === "string") text += p.text
-      if (partNeedsVision(p)) attachmentTokens += IMAGE_TOKEN_ESTIMATE
+      attachmentTokens += partTokens(p, partMedia(p))
     }
   }
   return countTokens(text) + attachmentTokens
 }
 
-const responsesHasImage = (input) => responseParts(input).some((p) => p && typeof p === "object" && partNeedsVision(p))
+
+const messageMedia = (messages) => {
+  const summary = newMedia()
+  if (!Array.isArray(messages)) return summary
+  for (const msg of messages) {
+    const parts = Array.isArray(msg.content) ? msg.content : typeof msg.content === "string" ? [msg.content] : []
+    for (const p of parts) if (p && typeof p === "object") noteMedia(summary, p)
+  }
+  return summary
+}
+const responsesMedia = (input) => {
+  const summary = newMedia()
+  for (const p of responseParts(input)) if (p && typeof p === "object") noteMedia(summary, p)
+  return summary
+}
 
 // 状态性 Responses 请求（previous_response_id / conversation）一律显式短路：
 // 插件无法确认该状态串由哪条原始连接、哪个模型签发，历史也无法从 delta 重建。
@@ -923,11 +1054,12 @@ export default {
           context: Number(m.limit?.context) > 0 ? Number(m.limit.context) : null,
           output: Number(m.limit?.output) > 0 ? Number(m.limit.output) : null,
           variants: (m.variants ?? []).filter((v) => v && typeof v.id === "string").map((v) => ({ id: v.id, settings: v.settings ?? {} })),
-          // 只有明确声明 image 输入才算 vision；pdf/video/attachment 不能替代。
-          vision: (Array.isArray(m.capabilities?.input) ? m.capabilities.input : []).some((t) => {
-            const v = String(t).toLowerCase()
-            return v === "image" || v.startsWith("image/")
-          }),
+          // 能力只认目录里的明确声明：image 是硬闸门；pdf/audio/video 是能力优先。
+          ...(() => {
+            const inputs = Array.isArray(m.capabilities?.input) ? m.capabilities.input.map((t) => String(t).toLowerCase()) : []
+            const has = (name) => inputs.some((v) => v === name || v.startsWith(`${name}/`) || v === `application/${name}`)
+            return { vision: has("image"), pdf: has("pdf"), audio: has("audio"), video: has("video") }
+          })(),
         }))
       catalogAt = Date.now()
       // 非空目录才裁剪：目录拉取失败/为空时保留健康记忆，不能把未知状态当幽灵清掉。
@@ -971,8 +1103,8 @@ export default {
         if (disk) healthDirty = false
       } catch {}
     }
-    const refreshCooldowns = (now) => {
-      if (now - cooldownAt < COOLDOWN_REFRESH_MS) return
+    const refreshCooldowns = (now, force = false) => {
+      if (!force && now - cooldownAt < COOLDOWN_REFRESH_MS) return
       cooldownAt = now
       for (const [model, rec] of readCooldowns(cooldownFile, now)) {
         const cur = cooldown.get(model)
@@ -1083,8 +1215,13 @@ export default {
       return { rec: null, ambiguous: live.length > 1 }
     }
 
-    const eligible = (m, hasImage, need) => {
-      if (hasImage && !m.vision) return false
+    // 能力匹配度：请求需要的、模型没声明的"能力优先"媒体类型数；0 = 全部支持。
+    const mediaFit = (m, media) => PREFERRED_MEDIA.filter((t) => media[t] > 0 && !m[t]).length
+    // 视觉硬闸门：图片和无法确认的未知二进制（document）只发给声明了 image 的模型——
+    // 纯文本模型会整单拒绝，宿主也不会替它们降级（fail closed）。
+    const needsVision = (media) => media.image || media.document > 0
+    const eligible = (m, media, need) => {
+      if (needsVision(media) && !m.vision) return false
       // 上下文未知（null/0）不能当作无限窗口放行：无法确认装得下就不选。
       if (need > 0) {
         if (!(Number(m.context) > 0)) return false
@@ -1093,7 +1230,7 @@ export default {
       return true
     }
 
-    const pick = (models, sessionID, hasImage, need, kind) => {
+    const pick = (models, sessionID, media, need, kind) => {
       const now = Date.now()
       const isTitle = kind === "title"
       // prefer 只是同健康档内的排序提示（不是独立策略）。
@@ -1110,8 +1247,12 @@ export default {
         if (failAt > okAt && now - failAt < FAIL_DEMOTE_MS) return 2
         return okAt > 0 ? 0 : 1
       }
-      const fits = models.filter((m) => eligible(m, hasImage, need))
-      const ok = fits.filter((m) => !(cooldown.get(m.id)?.until > now))
+      const fits = models.filter((m) => eligible(m, media, need))
+      const okAll = fits.filter((m) => !(cooldown.get(m.id)?.until > now))
+      // 能力优先：有支持所需附件类型的可用模型时只在它们里面选；没有才降级到其余模型
+      // （降级由 applyChoice 把附件替换成可执行的说明）。
+      const capable = okAll.filter((m) => mediaFit(m, media) === 0)
+      const ok = capable.length ? capable : okAll
       if (ok.length) {
         const stick = sticky.get(sessionID)?.model
         // 刚因持续失败被垫底的模型不再享有粘性，交给正常选择重新钉一个健康模型。
@@ -1127,6 +1268,8 @@ export default {
         const ring = [...fits].sort((a, b) => {
           const ga = group(a), gb = group(b)
           if (ga !== gb) return ga - gb
+          const fa = mediaFit(a, media), fb = mediaFit(b, media)
+          if (fa !== fb) return fa - fb
           if (ga === 0) {
             const newer = (healthOk.get(b.id) ?? 0) - (healthOk.get(a.id) ?? 0)
             if (newer !== 0) return newer
@@ -1189,8 +1332,9 @@ export default {
       // Cooling models are never selected here.
       const overflow = models
         .filter((m) => !(cooldown.get(m.id)?.until > now))
-        .filter((m) => (!hasImage || m.vision) && Number(m.context) > 0)
-        .sort((a, b) => (b.context ?? 0) - (a.context ?? 0))
+        .filter((m) => (!needsVision(media) || m.vision) && Number(m.context) > 0)
+        // 溢出也先看能力：声明了所需媒体且窗口最大的模型优先，让宿主的压缩更可能成功。
+        .sort((a, b) => mediaFit(a, media) - mediaFit(b, media) || (b.context ?? 0) - (a.context ?? 0))
       if (overflow.length) {
         // 溢出尝试也是一次真实分配：后续失败必须能从它继续，而不是重新开一轮。
         if (!isTitle) {
@@ -1227,7 +1371,15 @@ export default {
     }
 
     // ---- 选定模型之后对请求体做的“模型专属”处理（请求钩子与内部重试共用）----
-    const applyChoice = (body, choice, models, requestedVariant, key) => {
+    const applyChoice = (body, choice, models, requestedVariant, key, media) => {
+      const responses = Array.isArray(body.input) || typeof body.input === "string"
+      // 能力优先的降级：选中的模型不支持请求里的某类附件（pdf/audio/video）时，把附件
+      // 替换成可执行的说明再发；图片不会走到这里（硬闸门已在 eligible 拦住）。
+      const missing = PREFERRED_MEDIA.filter((t) => media?.[t] > 0 && !choice[t])
+      if (missing.length) {
+        const files = degradeMedia(body, missing, responses)
+        log(`MEDIA_DEGRADE types=${missing.join(",")} to=${choice.id} files=${files.join(",") || "-"}`)
+      }
       // 只剥离“本次选中的模型”曾拒绝的参数：同一 session/kind 换模型时，
       // 别的模型的请求字段必须原样保留。必须在选模型之后做。
       const rejected = rejectedFor(key, choice.id)
@@ -1277,7 +1429,6 @@ export default {
       // stream_options.include_usage 是 Chat Completions 专属字段：
       // Responses 请求没有该语义（宿主 Responses builder 从不发），注入会变成
       // 未知字段。只给 Chat 形状补；Responses 保持原样。
-      const responses = Array.isArray(body.input) || typeof body.input === "string"
       if (!responses && body.stream && !body.stream_options) body.stream_options = { include_usage: true }
     }
 
@@ -1395,8 +1546,9 @@ export default {
           restoreLast()
           return false
         }
-        refreshCooldowns(Date.now())
-        const choice = pick(models, sessionID, template.hasImage, template.need, kind)
+        // 内部重试的每一跳都强制读盘：别的进程刚写入的冷却/恢复必须立刻可见（最多十次小文件读取）。
+        refreshCooldowns(Date.now(), true)
+        const choice = pick(models, sessionID, template.media, template.need, kind)
         if (!choice) break
         if (choice.overflow) {
           // 没有装得下的候选：溢出是宿主"故意发出去触发压缩"的交接路径，
@@ -1411,7 +1563,7 @@ export default {
         } catch {
           break
         }
-        applyChoice(body, choice, models, template.requestedVariant, key)
+        applyChoice(body, choice, models, template.requestedVariant, key, template.media)
         const headers = new Headers(template.headers)
         headers.delete("content-length")
         headers.delete("content-encoding")
@@ -1509,7 +1661,7 @@ export default {
         sweepMemory({ pending, sticky, assigned, stripped, lastModel }, now)
         const isResponses = Array.isArray(body.input) || typeof body.input === "string" || typeof body.previous_response_id === "string"
         const payloadItems = isResponses ? body.input : body.messages
-        const hasImage = isResponses ? responsesHasImage(payloadItems) : messageHasImage(payloadItems)
+        const media = isResponses ? responsesMedia(payloadItems) : messageMedia(payloadItems)
         const need = isResponses ? estimateResponsesTokens(payloadItems) : estimateTokens(payloadItems)
         // 状态性请求（previous_response_id/conversation）一律显式短路，且必须在
         // 任何选模型之前判定：不调用 pick（无二次选择竞态）、不查粘性、不读响应体
@@ -1519,7 +1671,7 @@ export default {
         // 跳过真实请求并走 http.response 链）；http.response 入口先行排除标记。
         const cursor = statefulCursor(body)
         if (cursor) {
-          log(`RESP_STATEFUL_BLOCKED kind=${event.kind} cursor=${cursor} img=${hasImage} need=${need}`)
+          log(`RESP_STATEFUL_BLOCKED kind=${event.kind} cursor=${cursor} media=${mediaLabel(media)} need=${need}`)
           try {
             event.response = blockedResponse()
           } catch (e) {
@@ -1528,7 +1680,7 @@ export default {
           return
         }
         const models = await getFreeModels()
-        const choice = pick(models, event.sessionID, hasImage, need, event.kind)
+        const choice = pick(models, event.sessionID, media, need, event.kind)
         if (!choice) {
           // 失败关闭，但不再静默：原请求体不改写（虚拟模型名不会落到任何真实模型），
           // 由插件合成一条明确的错误直接短路。详见 noFreeModelMessage。
@@ -1536,7 +1688,7 @@ export default {
           const summary = summarizePool(models, cooldown, poolNow)
           const message = noFreeModelMessage(summary, { kind: event.kind, now: poolNow })
           log(
-            `NO_MODEL kind=${event.kind} img=${hasImage} need=${need} free=${summary.total} cooling=${summary.cooling.length} counts=${JSON.stringify(summary.counts)} earliest=${summary.earliest ?? "-"}; failing with explicit error`,
+            `NO_MODEL kind=${event.kind} media=${mediaLabel(media)} need=${need} free=${summary.total} cooling=${summary.cooling.length} counts=${JSON.stringify(summary.counts)} earliest=${summary.earliest ?? "-"}; failing with explicit error`,
           )
           try {
             event.response = noFreeModelResponse(message, summary.earliest)
@@ -1552,7 +1704,7 @@ export default {
         // 模板保存宿主的原始请求体（选模型之前、未剥离任何参数）：内部重试换模型时
         // 从同一份原始体出发，发给 B 的参数与 B 在请求钩子里本应得到的完全一致。
         const templateText = JSON.stringify(body)
-        applyChoice(body, choice, models, event.model?.variant, key)
+        applyChoice(body, choice, models, event.model?.variant, key, media)
 
         const headers = new Headers(req.headers)
         headers.delete("content-length")
@@ -1576,7 +1728,7 @@ export default {
             headers: new Headers(headers),
             bodyText: templateText,
             need,
-            hasImage,
+            media,
             requestedVariant: event.model?.variant ?? null,
             signal: req.signal,
           },
@@ -1584,7 +1736,7 @@ export default {
         pending.set(key, list)
         // 标题请求不 pin：它不能改变后续主请求的粘性或轮询位置。
         if (event.kind !== "title") sticky.set(event.sessionID, { model: choice.id, at: Date.now() })
-        log(`REQ kind=${event.kind} img=${hasImage} need=${need} -> ${choice.id} (${choice.why})`)
+        log(`REQ kind=${event.kind} media=${mediaLabel(media)} need=${need} -> ${choice.id} (${choice.why})`)
       },
       { providerID: "opencode" },
     )
