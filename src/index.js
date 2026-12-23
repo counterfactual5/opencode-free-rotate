@@ -163,6 +163,41 @@ const remapEffort = (body, value, rejected = new Set()) => {
   return touched
 }
 
+// 跨协议历史清洗：assistant 历史里顶层的 reasoning_details 是上一个模型/协议
+// 签发的字段，换模型重发会被上游直接拒绝（实测：messages[N].reasoning_details:
+// "cannot preserve this message field across protocols; stateful assistant
+// history requires matching provider_metadata"）。宿主只看到虚拟模型名，真正的
+// 换模型（含内部重试）只发生在插件里，宿主的换模型元数据清理不会触发，因此
+// 必须在这里清。
+// 规则刻意最小化（copy-on-write、幂等）：
+// - 只处理 Chat Completions 形状（body.messages 为数组）；Responses 的
+//   body.input（含其中的 reasoning 项）一律不碰；
+// - 只动 role === "assistant" 的条目，且只删顶层 reasoning_details 一个键；
+// - reasoning_content / reasoning_opaque / provider_metadata / content /
+//   tool_calls 等其余字段、user/tool/system 消息、嵌套对象里的同名字段全部
+//   原样保留（未被事故点名的一律不动）；
+// - 没有该字段时完全 no-op（不新建数组、不换引用），重复调用稳定收敛。
+// 返回被清洗的条目数（0 = 没有改动）。
+export function sanitizeAssistantHistory(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return 0
+  if (Array.isArray(body.input) || typeof body.input === "string") return 0
+  if (!Array.isArray(body.messages)) return 0
+  let cleaned = null
+  let count = 0
+  for (let i = 0; i < body.messages.length; i++) {
+    const msg = body.messages[i]
+    if (!msg || typeof msg !== "object" || Array.isArray(msg) || msg.role !== "assistant") continue
+    if (!Object.prototype.hasOwnProperty.call(msg, "reasoning_details")) continue
+    if (!cleaned) cleaned = [...body.messages]
+    const clone = { ...msg }
+    delete clone.reasoning_details
+    cleaned[i] = clone
+    count++
+  }
+  if (cleaned) body.messages = cleaned
+  return count
+}
+
 // 粗略 token 估算：中日韩字符约 1.5 字符/token，其余约 4 字符/token。
 export function countTokens(text) {
   if (!text) return 0
@@ -1373,6 +1408,12 @@ export default {
     // ---- 选定模型之后对请求体做的“模型专属”处理（请求钩子与内部重试共用）----
     const applyChoice = (body, choice, models, requestedVariant, key, media) => {
       const responses = Array.isArray(body.input) || typeof body.input === "string"
+      // 跨协议历史清洗（首发与内部重试共用本函数，两条路径同等生效）：
+      // assistant 历史里顶层的 reasoning_details 由上一个协议签发，换模型重发
+      // 会被上游拒绝；宿主只看到虚拟模型名，不会触发它自己的换模型元数据清理。
+      // 模板每跳重新 parse，幂等清洗不会累积；Responses 形状在 helper 内部短路。
+      const cleanedMsgs = sanitizeAssistantHistory(body)
+      if (cleanedMsgs) log(`REQ_SANITIZE reasoning_details n=${cleanedMsgs} model=${choice.id}`)
       // 能力优先的降级：选中的模型不支持请求里的某类附件（pdf/audio/video）时，把附件
       // 替换成可执行的说明再发；图片不会走到这里（硬闸门已在 eligible 拦住）。
       const missing = PREFERRED_MEDIA.filter((t) => media?.[t] > 0 && !choice[t])

@@ -1,6 +1,12 @@
 # TODO
 
-## v0.5.1 已实现（待发布）：媒体感知路由
+## v0.5.2 已实现（待发布）：跨协议推理历史清洗
+
+- 在 `applyChoice`（首发与内部重试共用）中，只从 Chat `messages` 里 `role === "assistant"` 的历史消息移除顶层 `reasoning_details`。不动 `reasoning_content`、assistant 正文、tool_calls、user/tool/system 消息、Responses `input`、`provider_metadata` 或 `reasoning_opaque`。
+- 根因：宿主始终只看到虚拟模型 `opencode/free-rotate`，不会感知插件内部从 Nemotron 切到 Muse；Muse 网关拒绝前一模型留下的 `reasoning_details`（需匹配 provider_metadata）。
+- 回归测试覆盖 helper 的 copy-on-write/idempotence、首发、内部单跳/多跳、Responses no-op 与字段保留；10/10 新测、170/170 全量通过。
+
+## v0.5.1 已发布：媒体感知路由
 
 - **别名必须声明输入类型**（实证 2026-12-22）：宿主按"选中模型"的能力决定附件能否
   随请求发送，而选中的是别名 `free-rotate`。别名只声明 text+image 时，宿主在插件
