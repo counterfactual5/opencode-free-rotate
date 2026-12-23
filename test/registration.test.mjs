@@ -185,7 +185,9 @@ test("注册：V2 model.transform 注册 opencode/free-rotate，不修改默认�
   assert.equal(draft.name, "Free Rotate")
   assert.equal(draft.status, "active")
   assert.equal(draft.enabled, true)
-  assert.deepEqual(draft.capabilities, { tools: true, input: ["text", "image"], output: ["text"] })
+  // 别名必须声明全部输入类型：宿主按选中模型的能力决定附件能否随请求发送，
+  // 否则 pdf/音视频在插件看到之前就被折成注记。插件自己负责按能力路由与降级。
+  assert.deepEqual(draft.capabilities, { tools: true, input: ["text", "image", "pdf", "audio", "video"], output: ["text"] })
   assert.deepEqual(draft.variants, [
     { id: "none", settings: { reasoningEffort: "none" } },
     { id: "medium", settings: { reasoningEffort: "medium" } },

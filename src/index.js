@@ -233,7 +233,9 @@ const partIsImage = (part) => {
 const partNeedsVision = (part) => {
   if (partIsImage(part)) return true
   const type = String(part?.type ?? "").toLowerCase()
-  const mime = partMime(part)
+  // 用完整解析的 mime（含嵌套 file 对象、data URL、扩展名推断）：文本附件不需要视觉，
+  // 不能因为类型只写在 data URL 里就被当成未知二进制。
+  const mime = partMimeOf(part)
   if (mime && !mime.startsWith("text/")) return true
   // 文件/附件：只有明确 text/* 才当作纯文本，其余（含 mime 缺失）按需要视觉处理。
   if (type === "file" || type === "attachment" || type === "input_file") return !mime.startsWith("text/")
@@ -256,17 +258,25 @@ const partName = (part) => {
   const f = partFile(part)
   const name = part?.filename ?? part?.name ?? f?.filename ?? f?.name
   if (typeof name === "string" && name) return name
-  const m = /([^/\\?#]+)(?:[?#].*)?$/.exec(String(f?.url ?? f?.file_id ?? part?.url ?? part?.file_id ?? ""))
+  // URL 形式的来源先去掉查询串/片段，避免把 ?sig=…/abc 的最后一段当成文件名。
+  const clean = String(f?.url ?? f?.file_id ?? part?.url ?? part?.file_id ?? "").split(/[?#]/)[0]
+  const m = /([^/\\]+)$/.exec(clean)
   return m ? m[1] : ""
 }
+// 通用二进制 MIME 不携带类型信息：此时按扩展名推断，否则 x.pdf 会被当成未知二进制走视觉闸门。
+const GENERIC_MIME = new Set(["", "application/octet-stream", "application/binary", "application/x-download", "application/download"])
+const EXT_MIME = [
+  [/\.pdf$/i, "application/pdf"],
+  [/\.(mp3|wav|m4a|ogg|flac|aac|opus|weba)$/i, "audio/mpeg"],
+  [/\.(mp4|mov|webm|mkv|avi|m4v)$/i, "video/mp4"],
+]
 const partMimeOf = (part) => {
   const f = partFile(part)
-  return (
-    partMime(part) ||
-    partMime(f) ||
-    dataUrlMime(f?.file_data ?? part?.file_data) ||
-    (partName(part).toLowerCase().endsWith(".pdf") ? "application/pdf" : "")
-  )
+  const declared = partMime(part) || partMime(f) || dataUrlMime(f?.file_data ?? part?.file_data)
+  if (declared && !GENERIC_MIME.has(declared.toLowerCase())) return declared
+  const name = partName(part).toLowerCase()
+  for (const [re, mime] of EXT_MIME) if (re.test(name)) return mime
+  return declared
 }
 // 部件携带的媒体类型：image / pdf / audio / video；无法确认是纯文本的其它二进制一律
 // 归为 document（按需要视觉处理，fail closed）；纯文本返回 null。
@@ -288,8 +298,9 @@ const payloadChars = (part) => {
   }
   return 0
 }
-// 尽力从 PDF 载荷里取页数：/Count 通常在页树对象里；对象流被压缩时取不到，
-// 此时按 ~20KB/页保守折算。最多按 1000 页计（每页 ≈ 2500 token）。
+// 尽力从 PDF 载荷里取页数。只认页树对象（/Type /Pages … /Count N）——书签 /Outlines
+// 也有 /Count，不能当页数；再用未压缩的页对象数量（/Type /Page）作第二信号。
+// 对象流被压缩时两者都取不到，按 ~20KB/页保守折算。最多按 1000 页计（每页 ≈ 2500 token）。
 const pdfPages = (data) => {
   let buf
   try {
@@ -298,20 +309,29 @@ const pdfPages = (data) => {
     return 0
   }
   if (!buf.length) return 0
-  let best = 0
-  for (const text of [buf.subarray(0, 65536).toString("latin1"), buf.subarray(Math.max(0, buf.length - 65536)).toString("latin1")]) {
-    const re = /\/Count\s+(\d+)/g
+  let pages = 0
+  const scan = (text) => {
+    const tree = /\/Type\s*\/Pages\b[^>]*?\/Count\s+(\d+)|\/Count\s+(\d+)[^>]*?\/Type\s*\/Pages\b/g
     let m
-    while ((m = re.exec(text))) best = Math.max(best, Number(m[1]))
+    while ((m = tree.exec(text))) pages = Math.max(pages, Number(m[1] ?? m[2]))
+    const leaf = text.match(/\/Type\s*\/Page(?!s)\b/g)
+    if (leaf) pages = Math.max(pages, leaf.length)
   }
-  if (best > 0) return Math.min(best, 1000)
+  if (buf.length <= 262_144) scan(buf.toString("latin1"))
+  else {
+    scan(buf.subarray(0, 65536).toString("latin1"))
+    scan(buf.subarray(buf.length - 65536).toString("latin1"))
+  }
+  if (pages > 0) return Math.min(pages, 1000)
   return Math.min(Math.ceil(buf.length / 20_000), 1000)
 }
 // 按类型估算一个附件的 token：图片/未知二进制按上界常数；PDF 按页数；
 // 音频 ≈ bytes/512（128kbps × 32 token/秒），视频 ≈ bytes/3000（1.2MB/s × 300 token/秒），
 // 高码率会被高估——方向安全。估算取向取"温和偏大"：估大只是绕开一个塞得下的模型，
 // 估小才会触发供应商拒绝和压缩弯路。
-const partTokens = (part, media) => {
+const partTokens = (part, media, degradable = false) => {
+  // degradable：该附件将被替换成一条说明（没有支持它的模型），窗口过滤按降级后的尺寸算。
+  if (degradable && PREFERRED_MEDIA.includes(media)) return 0
   const bytes = payloadChars(part) * BASE64_BYTES_PER_CHAR
   switch (media) {
     case "image":
@@ -319,7 +339,7 @@ const partTokens = (part, media) => {
       return IMAGE_TOKEN_ESTIMATE
     case "pdf": {
       const f = partFile(part)
-      return Math.max(IMAGE_TOKEN_ESTIMATE, pdfPages(f?.file_data ?? part?.file_data) * PDF_PAGE_TOKENS)
+      return Math.max(IMAGE_TOKEN_ESTIMATE, pdfPages(f?.file_data ?? part?.file_data ?? f?.data ?? part?.data) * PDF_PAGE_TOKENS)
     }
     case "audio":
       return Math.max(MEDIA_MIN_TOKENS, Math.round(bytes / 512))
@@ -342,6 +362,7 @@ const PREFERRED_MEDIA = ["pdf", "audio", "video"]
 const mediaLabel = (media) => {
   const labels = []
   if (media.image) labels.push("image")
+  if (media.document > 0) labels.push("document")
   for (const t of PREFERRED_MEDIA) if (media[t] > 0) labels.push(t)
   return labels.length ? labels.join(",") : "text"
 }
@@ -369,7 +390,7 @@ const degradeMedia = (body, missing, isResponses) => {
   return files
 }
 
-export function estimateTokens(messages) {
+export function estimateTokens(messages, { degradable = false } = {}) {
   let text = ""
   let attachmentTokens = 0
   for (const msg of messages ?? []) {
@@ -380,7 +401,7 @@ export function estimateTokens(messages) {
         if (partNeedsVision(p)) {
           // Do not count encoded attachment data as text as well as an image.
           if (typeof p.text === "string") text += p.text
-          attachmentTokens += partTokens(p, partMedia(p))
+          attachmentTokens += partTokens(p, partMedia(p), degradable)
         } else if (p.type === "text" || p.type === "input_text" || p.type === "output_text") {
           if (typeof p.text === "string") text += p.text
         } else {
@@ -432,18 +453,23 @@ const responseParts = (input) => {
       parts.push(item)
     }
     if (typeof item.summary === "string") parts.push({ type: "reasoning", text: item.summary })
+    else if (Array.isArray(item.summary)) parts.push({ type: "reasoning", text: JSON.stringify(item.summary) })
+    if (typeof item.encrypted_content === "string") parts.push({ type: "reasoning", text: item.encrypted_content })
   }
   return parts
 }
 
-export function estimateResponsesTokens(input) {
+export function estimateResponsesTokens(input, { degradable = false } = {}) {
   let text = ""
   let attachmentTokens = 0
   for (const p of responseParts(input)) {
     if (typeof p === "string") text += p
     else if (p && typeof p === "object") {
       if (typeof p.text === "string") text += p.text
-      attachmentTokens += partTokens(p, partMedia(p))
+      const media = partMedia(p)
+      attachmentTokens += partTokens(p, media, degradable)
+      // 非媒体的载荷型部件（如文本 input_file）：按解码后的字节折算，不能当 0。
+      if (!media && payloadChars(p)) attachmentTokens += Math.ceil((payloadChars(p) * BASE64_BYTES_PER_CHAR) / 4)
     }
   }
   return countTokens(text) + attachmentTokens
@@ -973,7 +999,7 @@ export default {
       shortCooldownMs: userCfg.shortCooldownMs ?? DEFAULTS.shortCooldownMs,
       freeLimitCooldownMs: userCfg.freeLimitCooldownMs ?? DEFAULTS.freeLimitCooldownMs,
       retryDelayMs: userCfg.retryDelayMs ?? DEFAULTS.retryDelayMs,
-      contextReserve: userCfg.contextReserve ?? DEFAULTS.contextReserve,
+      contextReserve: Number.isFinite(userCfg.contextReserve) && userCfg.contextReserve >= 0 ? userCfg.contextReserve : DEFAULTS.contextReserve,
       catalogTtlMs: userCfg.catalogTtlMs ?? DEFAULTS.catalogTtlMs,
       internalRetry: typeof userCfg.internalRetry === "boolean" ? userCfg.internalRetry : DEFAULTS.internalRetry,
       prefer: Array.isArray(userCfg.prefer) ? userCfg.prefer : DEFAULTS.prefer,
@@ -1009,11 +1035,19 @@ export default {
       } catch {}
     }
 
+    // ---- 免费池：运行时从 OpenCode 模型目录过滤，不再依赖每日同步 ----
+    // 必须先于注册回调声明：回调里读取 catalog，宿主若在 transform() 内立即执行回调，
+    // 晚声明会触发 TDZ ReferenceError。
+    let catalog = null
+    let catalogAt = 0
+
     // Register an opt-in alias only when the provider is available; never alter the default.
     if (typeof ctx.model?.transform === "function") {
       let skipped = null
+      let ran = false
       try {
         await ctx.model.transform((editor) => {
+          ran = true
           if (!editor.provider.get("opencode")) {
             skipped = "provider-unavailable"
             return
@@ -1030,7 +1064,9 @@ export default {
             model.providerID = "opencode"
             model.name = "Free Rotate"
             model.type = "chat"
-            model.capabilities = { tools: true, input: ["text", "image"], output: ["text"] }
+            // 宿主按"选中模型"的能力决定附件能否随请求发送：别名必须声明全部类型，
+            // 否则 pdf/音视频在插件看到之前就被宿主折成注记。插件自己负责按能力路由与降级。
+            model.capabilities = { tools: true, input: ["text", "image", "pdf", "audio", "video"], output: ["text"] }
             // 虚拟别名只提供三档：none（尽量不思考）、medium、max。
             // 注意：实际暴露的档位以配置里的模型条目为准，这里与之保持一致。
             model.variants = [
@@ -1052,16 +1088,15 @@ export default {
             }
           })
         })
+        // 回调可能被宿主延迟到目录构建时才执行：日志如实反映"已执行 / 已跳过 / 待执行"。
         if (skipped) log(`REGISTER_SKIP ${skipped}`)
-        else log(`REGISTER_OK ${cfg.autoModelID}`)
+        else if (ran) log(`REGISTER_OK ${cfg.autoModelID}`)
+        else log(`REGISTER_PENDING ${cfg.autoModelID}; alias is created when the host applies the transform`)
       } catch (e) {
         log(`REGISTER_ERROR ${e?.message ?? e}`)
       }
     }
 
-    // ---- 免费池：运行时从 OpenCode 模型目录过滤，不再依赖每日同步 ----
-    let catalog = null
-    let catalogAt = 0
     const bustCatalog = () => {
       catalog = null
       catalogAt = 0
@@ -1191,6 +1226,13 @@ export default {
       if (!Array.isArray(models) || !models.length) return
       const ids = new Set(models.map((m) => m?.id))
       let removed = false
+      // 回到目录里的模型必须重新参与健康跟踪：否则后续每次合并都会再把它清掉，
+      // 并把别的进程刚写入的健康记录从共享文件里抹掉。
+      for (const model of [...prunedModels]) {
+        if (!ids.has(model)) continue
+        prunedModels.delete(model)
+        removed = true
+      }
       for (const map of [healthOk, healthFail]) {
         for (const model of [...map.keys()]) {
           if (ids.has(model)) continue
@@ -1265,7 +1307,7 @@ export default {
       return true
     }
 
-    const pick = (models, sessionID, media, need, kind) => {
+    const pick = (models, sessionID, media, need, kind, needDegraded = need) => {
       const now = Date.now()
       const isTitle = kind === "title"
       // prefer 只是同健康档内的排序提示（不是独立策略）。
@@ -1282,11 +1324,18 @@ export default {
         if (failAt > okAt && now - failAt < FAIL_DEMOTE_MS) return 2
         return okAt > 0 ? 0 : 1
       }
-      const fits = models.filter((m) => eligible(m, media, need))
-      const okAll = fits.filter((m) => !(cooldown.get(m.id)?.until > now))
+      const notCooling = (m) => !(cooldown.get(m.id)?.until > now)
+      let fits = models.filter((m) => eligible(m, media, need))
+      let okAll = fits.filter(notCooling)
       // 能力优先：有支持所需附件类型的可用模型时只在它们里面选；没有才降级到其余模型
       // （降级由 applyChoice 把附件替换成可执行的说明）。
-      const capable = okAll.filter((m) => mediaFit(m, media) === 0)
+      let capable = okAll.filter((m) => mediaFit(m, media) === 0)
+      if (!capable.length && needDegraded < need) {
+        // 没有支持所需附件的模型：请求必然被降级，窗口过滤应按降级后的尺寸算，
+        // 否则大 PDF 会被当成谁都装不下而走溢出交接（绕过轮询与内部重试）。
+        fits = models.filter((m) => eligible(m, media, needDegraded))
+        okAll = fits.filter(notCooling)
+      }
       const ok = capable.length ? capable : okAll
       if (ok.length) {
         const stick = sticky.get(sessionID)?.model
@@ -1554,12 +1603,13 @@ export default {
         // Prompt too long: the model is fine. Leave it eligible and clear the
         // sticky choice so the host's compaction + retry can pick again.
         log(`RESPONSE_CONTEXT_OVERFLOW model=${rec.model}; no cooldown, host compaction handles it`)
-        if (sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
+        // 标题请求不 pin 也不能解 pin：它的失败不能改动主请求的路由状态（冷却是全局信号，保留）。
+        if (event.kind !== "title" && sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
         return
       }
       // 4xx 客户端错误（如格式不兼容该模型）：清除 sticky 换下一个模型尝试，但不加入长期冷却。
       log(`RESPONSE_CLIENT_ERROR status=${cls.status} model=${rec.model}; clearing sticky to try next model`)
-      if (sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
+      if (event.kind !== "title" && sticky.get(event.sessionID)?.model === rec.model) sticky.delete(event.sessionID)
     }
 
     // ---- 内部重试：在 http.response 钩子内换下一个免费模型重发 ----
@@ -1589,7 +1639,7 @@ export default {
         }
         // 内部重试的每一跳都强制读盘：别的进程刚写入的冷却/恢复必须立刻可见（最多十次小文件读取）。
         refreshCooldowns(Date.now(), true)
-        const choice = pick(models, sessionID, template.media, template.need, kind)
+        const choice = pick(models, sessionID, template.media, template.need, kind, template.needDegraded)
         if (!choice) break
         if (choice.overflow) {
           // 没有装得下的候选：溢出是宿主"故意发出去触发压缩"的交接路径，
@@ -1608,6 +1658,7 @@ export default {
         const headers = new Headers(template.headers)
         headers.delete("content-length")
         headers.delete("content-encoding")
+        const hopStartedAt = Date.now()
         let next
         try {
           // 头只在内存里过这一次 fetch；原 URL 原样复用，禁止跟随重定向，沿用原请求的中止信号。
@@ -1626,7 +1677,8 @@ export default {
         if (next.ok) {
           noteSuccess(choice.id)
           try {
-            clearUnavailableHistory(cooldownFile, choice.id, Date.now())
+            // 用本跳的开始时间：更晚到达的并发失败不能被这次成功抹掉（与宿主路径一致）。
+            clearUnavailableHistory(cooldownFile, choice.id, hopStartedAt)
           } catch (e) {
             log(`COOLDOWN_PERSIST_ERROR ${e?.message ?? e}`)
           }
@@ -1635,6 +1687,9 @@ export default {
             sticky.set(sessionID, { model: choice.id, at: Date.now() })
             lastModel.set(sessionID, { model: choice.id, at: Date.now() })
           }
+          // 与宿主路径的成功分支一致：保留一小段归因窗口。宿主拿到的是流式 200，
+          // 若流中途出错，retry 钩子仍能把失败归到真正服务的模型并冷却它。
+          pushPending(key, { model: choice.id, reqId: eventRequestID(event), done: false, ok: true, at: Date.now(), template: null })
           log(`INTERNAL_RETRY_OK kind=${kind} from=${from} to=${choice.id}`)
           event.response = next
           return true
@@ -1704,6 +1759,8 @@ export default {
         const payloadItems = isResponses ? body.input : body.messages
         const media = isResponses ? responsesMedia(payloadItems) : messageMedia(payloadItems)
         const need = isResponses ? estimateResponsesTokens(payloadItems) : estimateTokens(payloadItems)
+        // 没有模型支持请求里的 pdf/音视频时附件会被替换成说明；窗口过滤按这个降级尺寸算。
+        const needDegraded = isResponses ? estimateResponsesTokens(payloadItems, { degradable: true }) : estimateTokens(payloadItems, { degradable: true })
         // 状态性请求（previous_response_id/conversation）一律显式短路，且必须在
         // 任何选模型之前判定：不调用 pick（无二次选择竞态）、不查粘性、不读响应体
         // 建绑定。插件无法确认该状态串由哪条原始连接签发，历史也无法从 delta
@@ -1721,7 +1778,7 @@ export default {
           return
         }
         const models = await getFreeModels()
-        const choice = pick(models, event.sessionID, media, need, event.kind)
+        const choice = pick(models, event.sessionID, media, need, event.kind, needDegraded)
         if (!choice) {
           // 失败关闭，但不再静默：原请求体不改写（虚拟模型名不会落到任何真实模型），
           // 由插件合成一条明确的错误直接短路。详见 noFreeModelMessage。
@@ -1769,6 +1826,7 @@ export default {
             headers: new Headers(headers),
             bodyText: templateText,
             need,
+            needDegraded,
             media,
             requestedVariant: event.model?.variant ?? null,
             signal: req.signal,
@@ -1802,7 +1860,7 @@ export default {
             else pending.delete(key)
             // 歧义失败无法归咎到具体模型，不冷却；但也不能把会话粘在刚失败的
             // 模型上反复重试：清掉粘性，下一次请求从失败模型的下一个续接。
-            if (!event.response?.ok) sticky.delete(event.sessionID)
+            if (!event.response?.ok && event.kind !== "title") sticky.delete(event.sessionID)
             log(`RESPONSE_AMBIGUOUS kind=${event.kind}; multiple in-flight requests, not cooling any model`)
           }
           return
@@ -1873,7 +1931,7 @@ export default {
           else pending.delete(key)
           // 重试事件本身就意味着一次失败：不冷却（归因不明），但清掉粘性，
           // 下一次请求从失败模型的下一个续接，而不是粘在同一个模型上。
-          sticky.delete(event.sessionID)
+          if (event.kind !== "title") sticky.delete(event.sessionID)
         }
         const unsupportedParams = status === 400 ? parseUnsupportedParams(e.message) : []
         const unsupported = status === 400 && !!rec && (unsupportedParams.length > 0 || !!rec.unsupported)

@@ -1,6 +1,34 @@
 # TODO
 
-## v0.5.2 已实现（待发布）：跨协议推理历史清洗
+## v0.5.3 已实现（待发布）：三路并行审计修复
+
+路由与轮换（每项都有修复前会失败的回归测试）：
+- 内部重试成功后保留一段归因窗口：流中途出错时，retry 钩子能把失败归到真正
+  服务的模型并冷却它，不再粘着坏模型反复重试。
+- 标题请求的失败（含歧义）不再改动主请求的粘性；冷却仍保留（全局信号）。
+- 内部重试成功时用"本跳开始时间"清不可用历史，不会抹掉并发的更新失败。
+- 被裁掉的模型回到目录后重新参与健康跟踪，别的进程写的新记录不再被洗掉。
+
+媒体与估算：
+- 自注册的别名声明全部五类输入（`text/image/pdf/audio/video`）；注册回调读取的
+  `catalog` 先于回调声明（宿主立即执行回调也不再 TDZ）；回调延迟执行时日志记
+  `REGISTER_PENDING` 而非误报成功。
+- PDF 页数只认页树 `/Count`（书签的 `/Count` 不算页数），无 `/Count` 时数未压缩
+  页对象；`file.data` 形式的载荷同样按页数估算。
+- Responses 的文本附件按解码字节估算，且不再被当成需要视觉的二进制。
+- 通用二进制 MIME（octet-stream 等）+ `.pdf/.mp3/.mp4…` 扩展名按扩展名推断类型。
+- 没有支持附件的模型时，窗口过滤按降级后的尺寸算，大 PDF 不再误走溢出交接。
+- `document` 进入日志标签；URL 形式的文件名先去掉查询串；`contextReserve`
+  校验类型；Responses 的 reasoning 摘要数组与 encrypted_content 计入上下文。
+
+已核实、暂不改（记录原因）：
+- 响应钩子在无 requestID 且只有一条在途记录时，可能把同会话同类型的"外来"
+  响应（用户中途切到真实模型）归到 free-rotate 模型上。修法需要先验证宿主在
+  http.response 里传的是否就是请求钩子产出的同一个 Request 对象；未验证前不动。
+- 低码率音频/视频会被低估（启发式按 128kbps / 1.2MB/s 折算）；估算取向是
+  "温和偏大"，低估方向靠溢出交接兜底，暂不调整。
+
+## v0.5.2 已发布：跨协议推理历史清洗
 
 - 在 `applyChoice`（首发与内部重试共用）中，只从 Chat `messages` 里 `role === "assistant"` 的历史消息移除顶层 `reasoning_details`。不动 `reasoning_content`、assistant 正文、tool_calls、user/tool/system 消息、Responses `input`、`provider_metadata` 或 `reasoning_opaque`。
 - 根因：宿主始终只看到虚拟模型 `opencode/free-rotate`，不会感知插件内部从 Nemotron 切到 Muse；Muse 网关拒绝前一模型留下的 `reasoning_details`（需匹配 provider_metadata）。

@@ -202,14 +202,20 @@ routed on the alias:
 
 **Estimates follow the billing driver, not the bytes.** Images use the
 normalized upper bound (the host caps images at 2000×2000 ≈ 5.3k tokens; the
-constant is 5500). PDFs are estimated per page (`/Count` parsed from the
-payload when available, otherwise ~20 KB per page) at 2500 tokens per page, so
-a 50-page document is not mistaken for a single image. Audio is ≈ bytes/512 and
-video ≈ bytes/3000 with a 4000-token floor. Estimates lean slightly high on
-purpose: over-estimating only skips a model that would have fit, while
-under-estimating causes a provider rejection and a detour through compaction.
-When nothing fits, the overflow hand-off prefers a model that declares the
-needed media type and has the widest window.
+constant is 5500). PDFs are estimated per page at 2500 tokens: the page-tree
+`/Count` is read when present (an outline's `/Count` is not mistaken for
+pages), otherwise uncompressed page objects are counted, otherwise ~20 KB per
+page is assumed — so a 50-page document is not mistaken for a single image.
+Audio is ≈ bytes/512 and video ≈ bytes/3000 with a 4000-token floor; text
+attachments are sized by their decoded bytes rather than treated as images.
+Estimates lean slightly high on purpose: over-estimating only skips a model
+that would have fit, while under-estimating causes a provider rejection and a
+detour through compaction. When the request carries a pdf/audio/video
+attachment and no capable model is available, the window filter uses the
+*degraded* size (the attachment becomes a short note), so a large PDF does not
+take the overflow hand-off when the degraded request fits. When nothing fits,
+the overflow hand-off prefers a model that declares the needed media type and
+has the widest window.
 
 ## Reasoning tiers
 
@@ -224,7 +230,7 @@ entry, or the host supplies its own default set:
       "free-rotate": {
         "capabilities": {
           "tools": true,
-          "input": ["text", "image"],
+          "input": ["text", "image", "pdf", "audio", "video"],
           "output": ["text"],
           "reasoning": { "supported": true, "effort": ["none", "medium", "max"] }
         }
@@ -236,7 +242,10 @@ entry, or the host supplies its own default set:
 
 `none` has to be listed in `effort`: on OpenCode 2.6.0, `toggle: true` did not
 add a `none` variant for this entry. Keep the entry and the plugin's
-registration in sync when changing tiers.
+registration in sync when changing tiers. The `input` list must also match the
+plugin's registration (all five types): the host decides whether an attachment
+may travel from the alias's declared input, and the plugin handles routing and
+degradation for the types it declares.
 
 ## Configuration (optional)
 
@@ -315,7 +324,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.2'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.3'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 
