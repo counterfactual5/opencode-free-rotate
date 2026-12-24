@@ -1095,6 +1095,18 @@ export default {
       } catch (e) {
         log(`REGISTER_ERROR ${e?.message ?? e}`)
       }
+      // 宿主把 transform 回调延迟到目录构建时执行。冷启动时若宿主先解析 agent 的模型、
+      // 后构建目录，agents.*.model = opencode/free-rotate 会因别名尚不存在而回退到父会话
+      // 模型。这里主动触发一次目录构建，让别名尽早进入目录；拿不到就按原样等待宿主。
+      if (!ran && typeof ctx.model?.list === "function") {
+        try {
+          await ctx.model.list()
+          if (ran && !skipped) log(`REGISTER_OK ${cfg.autoModelID}; alias created by an early catalog build`)
+          else if (!ran) log(`REGISTER_PENDING ${cfg.autoModelID}; early catalog build did not apply the transform`)
+        } catch (e) {
+          log(`REGISTER_PENDING ${cfg.autoModelID}; early catalog build failed: ${e?.message ?? e}`)
+        }
+      }
     }
 
     const bustCatalog = () => {

@@ -324,7 +324,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.3'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.4'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 

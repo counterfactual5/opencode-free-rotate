@@ -128,6 +128,31 @@ test("M1：宿主延迟执行回调时，日志如实记录待执行，而不是
   live.dispose?.()
 })
 
+test("冷启动：宿主在目录构建时才应用回调，插件主动触发一次构建让别名尽早注册", async (t) => {
+  const env = isolate(t, { models: [model("a-free", { context: 123_456 })] })
+  // 模拟宿主：transform 只登记回调，model.list() 构建目录时才应用。
+  const pending = []
+  let listCalls = 0
+  env.ctx.model.transform = async (cb) => {
+    pending.push(cb)
+  }
+  env.ctx.model.list = async () => {
+    listCalls++
+    for (const cb of pending.splice(0)) {
+      cb({
+        provider: { get: (id) => (id === "opencode" ? {} : undefined) },
+        get: () => undefined,
+        update: (pid, mid, fn) => fn({}),
+      })
+    }
+    return [model("a-free", { context: 123_456 })]
+  }
+  const live = await env.start()
+  assert.ok(listCalls >= 1, "setup triggers an early catalog build")
+  assert.match(logText(env), /REGISTER_OK free-rotate; alias created by an early catalog build/)
+  await live.dispose?.()
+})
+
 test("M3：PDF 页数只认页树 /Count，不把书签 /Count 当页数；无 /Count 时按未压缩页对象数", () => {
   const withOutlines = estimateTokens([{ role: "user", content: [pdfPart(b64(pdfText({ pages: 3, outlines: 40 })), "toc.pdf")] }])
   assert.ok(withOutlines >= 3 * 2500 && withOutlines < 4 * 2500, `3 pages with a 40-entry outline must not estimate as 40 pages (got ${withOutlines})`)

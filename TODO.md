@@ -1,6 +1,13 @@
 # TODO
 
-## v0.5.3 已实现（待发布）：三路并行审计修复
+## v0.5.4 已实现（待发布）：冷启动时别名尽早注册
+
+- 宿主把 `model.transform` 回调延迟到目录构建时执行。冷启动若宿主先解析 agent 的模型，
+  `agents.general/explore.model = opencode/free-rotate` 会因别名尚不存在而回退到父会话
+  模型（实测 2026-12-23/24：subagent 全部跑在 llm-christmas/auto 上）。插件在 setup
+  末尾主动触发一次 `ctx.model.list()`，让别名尽早进入目录。
+
+## v0.5.3 已发布：三路并行审计修复
 
 路由与轮换（每项都有修复前会失败的回归测试）：
 - 内部重试成功后保留一段归因窗口：流中途出错时，retry 钩子能把失败归到真正
