@@ -10,6 +10,9 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 const pluginPath = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "index.js")).href
 const { default: plugin } = await import(pluginPath)
 
+// 内部重试会走 fetch（默认 providerSettings 指向 opencode.ai）：打桩杜绝真实网络请求。
+globalThis.fetch = async () => { throw new TypeError("fetch failed") }
+
 const NULL_COST = () => [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
 const model = (id, extra = {}) => ({
   id,
@@ -279,4 +282,69 @@ test("separate provider: no reachable target -> fail fast with clear error", asy
   assert.equal(event.response.status, 400)
   const text = await event.response.text()
   assert.ok(/no reachable target|no reachable/i.test(text), `expected unreachable message, got: ${text}`)
+})
+
+test("separate provider: 403 RegionError cools the model as unavailable (no endless hard 403)", async (t) => {
+  const iso = isolate(t, {
+    config: { providerID: "free-rotate", autoModelID: "fr-auto" },
+    models: [model("test-free")],
+  })
+  const { hooks, stateHome } = { ...iso, ...await iso.start() }
+
+  const body = { model: "fr-auto", messages: [{ role: "user", content: "test" }] }
+  const event = {
+    sessionID: "region-s",
+    kind: "primary",
+    model: { variant: null },
+    request: new Request("http://127.0.0.1:1/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  }
+  await hooks["http.request"](event)
+  assert.equal(JSON.parse(await event.request.text()).model, "test-free")
+  const regionBody = JSON.stringify({ type: "error", error: { type: "RegionError", message: "This model is not available in your country" } })
+  await hooks["http.response"]({
+    sessionID: "region-s",
+    kind: "primary",
+    response: new Response(regionBody, { status: 403, headers: { "content-type": "application/json" } }),
+  })
+
+  // 被地区限制的模型必须按 unavailable 冷却 + 记入历史（2h 垫底），而不是"client 错误不冷却"。
+  const file = path.join(stateHome, "opencode", "free-rotate", "free-rotate.cooldowns.json")
+  const state = JSON.parse(fs.readFileSync(file, "utf8"))
+  assert.equal(state.cooldowns?.["test-free"]?.reason, "model-unavailable", `cooldown state: ${JSON.stringify(state.cooldowns)}`)
+  assert.ok(state.unavailableHistory?.["test-free"]?.count >= 1, "expected unavailable history entry")
+})
+
+test("separate provider: gateway auth headers persist across service instances (cache fallback)", async (t) => {
+  const iso = isolate(t, {
+    config: { providerID: "free-rotate", autoModelID: "fr-auto" },
+    models: [model("test-free")],
+    // 当前实例的 provider.get 只给了 baseURL、没有 headers（实测部分新起实例如此）。
+    providerInfo: { data: { settings: { baseURL: "https://opencode.ai/inference/openai/v1" } } },
+  })
+  // 预置缓存文件，模拟长驻实例之前写入的网关认证头。
+  const stateDir = path.join(iso.stateHome, "opencode", "free-rotate")
+  fs.mkdirSync(stateDir, { recursive: true })
+  fs.writeFileSync(path.join(stateDir, "free-rotate.target-headers.json"), JSON.stringify({ headers: { "x-opencode-org-id": "wrk_cached" } }))
+  const { hooks } = await iso.start()
+
+  const body = { model: "fr-auto", messages: [{ role: "user", content: "test" }] }
+  const event = {
+    sessionID: "cache-s",
+    kind: "primary",
+    model: { variant: null },
+    request: new Request("http://127.0.0.1:1/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer host-key" },
+      body: JSON.stringify(body),
+    }),
+  }
+  await hooks["http.request"](event)
+  assert.equal(event.request.url, "https://opencode.ai/inference/openai/v1/chat/completions")
+  // 缓存的网关认证头被带上，宿主旧凭据被清掉。
+  assert.equal(event.request.headers.get("x-opencode-org-id"), "wrk_cached")
+  assert.equal(event.request.headers.get("authorization"), null)
 })

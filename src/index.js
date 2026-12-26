@@ -1095,6 +1095,25 @@ export default {
       const h2 = rawInfo?.data?.headers ?? null
       const h3 = s1?.headers ?? null
       targetHeaders = h1 ?? h2 ?? h3
+      // 网关认证头（x-opencode-org-id）不一定出现在每个服务实例的 provider.get 里
+      // （实测：长驻实例带、部分新起实例不带）。把最近一次确认到的头持久化到
+      // 本地状态目录：当前实例缺头时回退用缓存，避免重定向丢掉网关凭据 401。
+      // 只存键名→值的小 JSON，0600 权限，与冷却/轮询状态文件同目录同策略。
+      const targetHeadersFile = path.join(stateDir, "free-rotate.target-headers.json")
+      try {
+        if (targetHeaders && typeof targetHeaders === "object" && Object.keys(targetHeaders).length > 0) {
+          fs.writeFileSync(targetHeadersFile, JSON.stringify({ headers: targetHeaders, at: new Date().toISOString() }), { mode: 0o600 })
+        } else {
+          let cached = null
+          try { cached = JSON.parse(fs.readFileSync(targetHeadersFile, "utf8")).headers } catch {}
+          if (cached && typeof cached === "object" && Object.keys(cached).length > 0) {
+            targetHeaders = cached
+            log(`SEPARATE_PROVIDER_HEADERS_CACHED providerID=${providerID}; current provider.get() has no auth headers — redirecting with cached gateway headers [${Object.keys(cached).join("|")}]`)
+          }
+        }
+      } catch (e) {
+        log(`TARGET_HEADERS_CACHE_ERROR ${e?.message ?? e}`)
+      }
       // 诊断：把 get 的真实形状（脱敏）打出来，供判断重定向是否可行。
       // 只记结构键名与布尔/类型，绝不记录 apiKey 明文或任何敏感值。
       try {
@@ -1654,6 +1673,10 @@ export default {
         }
       }
       if ((status === 400 || status === 410) && classifyProviderError(message) === "model-unavailable") return { type: "unavailable", status }
+      // 403 RegionError（实测 opencode 网关）：该免费模型在当前地区不提供。
+      // 复用 unavailable 通道：冷却翻倍退避 + 2h 垫底 + 内部重试换下一个模型，
+      // 避免被地区限制的模型反复被轮中、每次都给会话回一条硬 403。
+      if (status === 403 && /region|not available in your country/i.test(message)) return { type: "unavailable", status }
       const params = status === 400 ? parseUnsupportedParams(message) : []
       if (status === 400 && params.length) return { type: "unsupported", status, params }
       if (status === 400 && isContextOverflow(message)) return { type: "overflow", status }

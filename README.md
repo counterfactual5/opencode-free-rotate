@@ -344,6 +344,14 @@ a clear error instead of sending requests to the dead placeholder URL.
 The `providerID` must be a non-empty string. When empty or omitted, aliases are
 registered under `opencode` (legacy behavior).
 
+403 `RegionError` responses ("This model is not available in your country")
+are treated as a persistent per-model unavailability: the model gets the
+unavailable cooldown ladder (30 min doubling to 24 h, 2 h health demotion) and
+internal retry rotates to the next free model instead of returning the hard
+error. Gateway auth headers are also cached in the plugin's state directory,
+so a service instance whose `provider.get` omits them still redirects with
+the last known gateway headers.
+
 `unavailableCooldownMs` must be a positive finite number; invalid values use
 the 30-minute default. This is the initial duration, capped at 24 hours; each
 subsequent unavailable failure after expiry doubles it, up to 24 hours. Failures
@@ -379,7 +387,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.7'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.8'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 
