@@ -1075,8 +1075,9 @@ export default {
     // 独立 provider（taskfit 同款）：创建后请求在 hook 里拦截并重定向到 opencode 端点。
     const regProvider = providerID || "opencode"
     let targetSettings = null
+    let targetHeaders = null
     if (providerID) {
-      // 拿到 opencode 聚合器的 endpoint（baseURL/apiKey）用于重定向。
+      // 拿到 opencode 聚合器的 endpoint（baseURL/apiKey/认证头）用于重定向。
       let rawInfo = null
       try {
         rawInfo = await ctx.provider?.get?.({ providerID: "opencode" })
@@ -1087,6 +1088,13 @@ export default {
       const s1 = rawInfo?.settings ?? null
       const s2 = rawInfo?.data?.settings ?? null
       targetSettings = s1 ?? s2 ?? null
+      // 网关认证头（如 x-opencode-org-id）可能挂在 provider 顶层或 settings 里。
+      // 实测 opencode 网关只认这个头：带宿主 Bearer key 反而 401，所以重定向时
+      // 必须原样带上目标 provider 的 headers。
+      const h1 = rawInfo?.headers ?? null
+      const h2 = rawInfo?.data?.headers ?? null
+      const h3 = s1?.headers ?? null
+      targetHeaders = h1 ?? h2 ?? h3
       // 诊断：把 get 的真实形状（脱敏）打出来，供判断重定向是否可行。
       // 只记结构键名与布尔/类型，绝不记录 apiKey 明文或任何敏感值。
       try {
@@ -1105,7 +1113,8 @@ export default {
         }
         const hasBase = typeof targetSettings?.baseURL === "string" && targetSettings.baseURL.length > 0
         const hasKey = typeof targetSettings?.apiKey === "string" && targetSettings.apiKey.length > 0
-        log(`SEPARATE_PROVIDER_PROBE providerID=${providerID} getShape=${describe(rawInfo)} settingsShape=${describe(targetSettings)} hasBaseURL=${hasBase} hasAPIKey=${hasKey}`)
+        const headerKeys = targetHeaders && typeof targetHeaders === "object" ? Object.keys(targetHeaders).join("|") : ""
+        log(`SEPARATE_PROVIDER_PROBE providerID=${providerID} getShape=${describe(rawInfo)} settingsShape={${describe(targetSettings)?.slice(1, -1)?.replace(/"(apiKey|token|authorization|cookie)":"string"/g, '"$1":"<redacted>"')}} hasBaseURL=${hasBase} hasAPIKey=${hasKey} headers=[${headerKeys}]`)
       } catch {}
       // 关键前置检查：独立 provider 依赖把请求重定向到 opencode 的真实 endpoint。
       // 若 opencode 未暴露可用的 baseURL（内置聚合器常以会话凭据传输，而非
@@ -1918,15 +1927,31 @@ export default {
         headers.delete("content-encoding") // 重写后的 body 是未压缩 JSON
 
         // 独立 provider 时把请求重定向到 opencode 聚合器的真实 endpoint。
-        // 虚拟模型在 opencode SDK 下注册的占位 baseURL（127.0.0.1:1）不可达，
+        // 虚拟模型在 opencode SDK 下注册的占位 baseURL（127.0.0.1:1/v1）不可达，
         // 必须改到 opencode 的 settings.baseURL 才能到达实际网关。
         if (providerID && targetSettings?.baseURL) {
           const original = new URL(req.url)
           const upstream = new URL(targetSettings.baseURL)
-          // 只替换 origin（协议 + 主机 + 端口），保留原始路径
-          const targetUrl = `${upstream.origin}${original.pathname}`
+          // 路径改写：把占位 baseURL 的 base path（注册占位 provider 时固定为
+          // /v1）整段换成目标的 base path。目标常带前缀（如
+          // https://opencode.ai/inference/openai/v1），只换 origin 会丢掉前缀打 404。
+          const placeholderBase = "/v1"
+          const targetBase = (upstream.pathname || "/").replace(/\/+$/, "")
+          let suffix = original.pathname
+          if (suffix.startsWith(placeholderBase)) suffix = suffix.slice(placeholderBase.length)
+          const targetUrl = `${upstream.origin}${targetBase}${suffix}`
+          // 认证：实测 opencode 网关只认目标 provider 的 headers（x-opencode-org-id），
+          // 携带宿主 Bearer key 反而 401；目标没有 apiKey 时必须先清掉旧凭据。
+          if (targetHeaders) {
+            for (const [hk, hv] of Object.entries(targetHeaders)) {
+              if (hv != null && hk) headers.set(hk, String(hv))
+            }
+          }
           if (targetSettings.apiKey) {
             headers.set("authorization", `Bearer ${targetSettings.apiKey}`)
+          } else {
+            headers.delete("authorization")
+            headers.delete("x-api-key")
           }
           req = new Request(targetUrl, { method: req.method, headers, body: await req.clone().text(), signal: req.signal })
         } else if (providerID) {

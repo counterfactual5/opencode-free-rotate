@@ -333,7 +333,13 @@ When `providerID` is set, the plugin creates a separate provider via
 `ctx.provider.transform` (same pattern as taskfit) and registers the aliases
 under it. Requests to the virtual models are intercepted in the `http.request`
 hook and redirected to the `opencode` aggregator's endpoint (fetched via
-`ctx.provider.get({ providerID: "opencode" })`).
+`ctx.provider.get({ providerID: "opencode" })`). The redirect rewrites the
+placeholder base path (`/v1`) to the target's full base path (e.g.
+`https://opencode.ai/inference/openai/v1`), copies the target provider's
+`headers` (such as `x-opencode-org-id`, which is what the gateway actually
+authenticates), and drops any stale `Authorization` header when the target has
+no `apiKey`. If the aggregator exposes no `baseURL`, the plugin fails fast with
+a clear error instead of sending requests to the dead placeholder URL.
 
 The `providerID` must be a non-empty string. When empty or omitted, aliases are
 registered under `opencode` (legacy behavior).
@@ -373,7 +379,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.5'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.7'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 

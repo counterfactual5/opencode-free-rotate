@@ -22,7 +22,7 @@ const model = (id, extra = {}) => ({
   ...extra,
 })
 
-function isolate(t, { config, models = [], providerSettings } = {}) {
+function isolate(t, { config, models = [], providerSettings, providerInfo } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "free-rotate-sep-"))
   const home = path.join(root, "home")
   const configHome = path.join(root, "xdg-config")
@@ -70,6 +70,7 @@ function isolate(t, { config, models = [], providerSettings } = {}) {
       get: async (opts) => {
         providerCalls.push(opts)
         if (opts.providerID === "opencode") {
+          if (providerInfo) return providerInfo
           return { data: { settings: providerSettings || { baseURL: "https://opencode.ai/v1", apiKey: "test-key" } } }
         }
         return undefined
@@ -198,6 +199,48 @@ test("separate provider: URL rewriting redirects to opencode endpoint", async (t
   // Should have authorization header
   const auth = event.request.headers.get("authorization")
   assert.equal(auth, "Bearer test-key")
+})
+
+test("separate provider: real gateway shape — path prefix preserved, org header copied, no bearer", async (t) => {
+  // 真实 opencode 网关的形状（实测）：baseURL 带 /inference/openai/v1 前缀、
+  // 认证靠 settings.headers 里的 x-opencode-org-id、没有 apiKey，
+  // 且带宿主 Bearer key 会 401。
+  const { hooks } = await isolate(t, {
+    config: { providerID: "free-rotate", autoModelID: "fr-auto" },
+    models: [model("test-free")],
+    providerInfo: {
+      data: {
+        settings: { baseURL: "https://opencode.ai/inference/openai/v1" },
+        headers: { "x-opencode-org-id": "wrk_test123" },
+      },
+    },
+  }).start()
+
+  const body = { model: "fr-auto", messages: [{ role: "user", content: "test" }] }
+  const event = {
+    sessionID: "test-session",
+    kind: "primary",
+    model: { variant: null },
+    request: new Request("http://127.0.0.1:1/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer host-session-key" },
+      body: JSON.stringify(body),
+    }),
+  }
+
+  await hooks["http.request"](event)
+
+  assert.ok(event.request)
+  const newUrl = event.request.url
+  assert.equal(
+    newUrl,
+    "https://opencode.ai/inference/openai/v1/chat/completions",
+    `expected full base path preserved, got: ${newUrl}`,
+  )
+  // 网关认证头必须原样带上
+  assert.equal(event.request.headers.get("x-opencode-org-id"), "wrk_test123")
+  // 无 apiKey 时必须清掉宿主旧凭据（实测带 Bearer 会 401）
+  assert.equal(event.request.headers.get("authorization"), null)
 })
 
 test("separate provider: falls back to opencode when providerID not set", async (t) => {
