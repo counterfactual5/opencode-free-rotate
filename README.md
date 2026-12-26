@@ -313,6 +313,31 @@ models are not filtered out for a 200K alias. If the request still exceeds every
 candidate, the overflow hand-off (host compaction) applies as usual. Omitting
 `aliases` falls back to a single `{ "id": autoModelID }`.
 
+### Separate provider (`providerID`)
+
+By default, virtual aliases are registered under the `opencode` provider, mixed
+in with the real free models. You can optionally create a separate provider so
+your virtual models appear in their own group in the model picker:
+
+```json
+{
+  "providerID": "free-rotate",
+  "aliases": [
+    { "id": "free-rotate" },
+    { "id": "free-rotate-200k", "context": 200000 }
+  ]
+}
+```
+
+When `providerID` is set, the plugin creates a separate provider via
+`ctx.provider.transform` (same pattern as taskfit) and registers the aliases
+under it. Requests to the virtual models are intercepted in the `http.request`
+hook and redirected to the `opencode` aggregator's endpoint (fetched via
+`ctx.provider.get({ providerID: "opencode" })`).
+
+The `providerID` must be a non-empty string. When empty or omitted, aliases are
+registered under `opencode` (legacy behavior).
+
 `unavailableCooldownMs` must be a positive finite number; invalid values use
 the 30-minute default. This is the initial duration, capped at 24 hours; each
 subsequent unavailable failure after expiry doubles it, up to 24 hours. Failures
@@ -327,7 +352,7 @@ message in plain text or a JSON `error.message`; generic status codes and
 undocumented error codes alone are not treated as model failures.
 
 Other keys: `autoModelID` (the virtual model id, default `free-rotate`),
-`aliases`, `shortCooldownMs`, `freeLimitCooldownMs`, `retryDelayMs`,
+`aliases`, `providerID`, `shortCooldownMs`, `freeLimitCooldownMs`, `retryDelayMs`,
 `contextReserve`, `catalogTtlMs`, `prefer`, `exclude`.
 
 ## Install

@@ -17,6 +17,11 @@ const DEFAULTS = {
   // 每个条目：{ id: "free-rotate-200k", context: 200_000 }
   // 不填 aliases 时自动从 autoModelID 生成单条默认值。
   aliases: [],
+  // 可选：虚拟模型所属的 provider 名（taskfit 同款模式）。
+  // 空字符串 = 沿用旧行为（注册在 opencode provider 下）。
+  // 非空 = 通过 ctx.provider.transform 创建独立 provider，请求在 hook 里
+  // 拦截后重定向到 opencode 聚合器的 endpoint。
+  providerID: "",
   shortCooldownMs: 5 * 60_000,
   freeLimitCooldownMs: 60 * 60_000,
   retryDelayMs: 300,
@@ -1031,6 +1036,12 @@ export default {
       : [{ id: cfg.autoModelID, context: null, output: null }]
     const aliasIDs = new Set(aliases.map((a) => a.id))
 
+    // 独立 provider：非空时走 taskfit 同款模式（ctx.provider.transform 创建，
+    // 占位 baseURL，hook 拦截后重定向到 opencode 聚合器）。
+    const providerID = typeof userCfg.providerID === "string" && userCfg.providerID.length > 0
+      ? userCfg.providerID
+      : DEFAULTS.providerID
+
     // 日志只增不减会拖累磁盘：超过 1MB 时截断，保留最近一半。
     const trimLog = () => {
       const size = fs.statSync(logFile).size
@@ -1061,6 +1072,66 @@ export default {
     let catalog = null
     let catalogAt = 0
 
+    // 独立 provider（taskfit 同款）：创建后请求在 hook 里拦截并重定向到 opencode 端点。
+    const regProvider = providerID || "opencode"
+    let targetSettings = null
+    if (providerID) {
+      // 拿到 opencode 聚合器的 endpoint（baseURL/apiKey）用于重定向。
+      let rawInfo = null
+      try {
+        rawInfo = await ctx.provider?.get?.({ providerID: "opencode" })
+      } catch (e) {
+        log(`SEPARATE_PROVIDER_PROBE get failed: ${e?.message ?? e}`)
+      }
+      // 兼容可能的多种返回形状：{settings} / {data:{settings}} / 直接 settings。
+      const s1 = rawInfo?.settings ?? null
+      const s2 = rawInfo?.data?.settings ?? null
+      targetSettings = s1 ?? s2 ?? null
+      // 诊断：把 get 的真实形状（脱敏）打出来，供判断重定向是否可行。
+      // 只记结构键名与布尔/类型，绝不记录 apiKey 明文或任何敏感值。
+      try {
+        const describe = (o) => {
+          if (o == null) return "null"
+          if (typeof o !== "object") return String(typeof o)
+          const keys = Object.keys(o)
+          const summary = {}
+          for (const k of keys) {
+            const v = o[k]
+            summary[k] = typeof v === "object" && v !== null
+              ? `object{${Object.keys(v).join(",") || "∅"}}`
+              : typeof v
+          }
+          return JSON.stringify(summary)
+        }
+        const hasBase = typeof targetSettings?.baseURL === "string" && targetSettings.baseURL.length > 0
+        const hasKey = typeof targetSettings?.apiKey === "string" && targetSettings.apiKey.length > 0
+        log(`SEPARATE_PROVIDER_PROBE providerID=${providerID} getShape=${describe(rawInfo)} settingsShape=${describe(targetSettings)} hasBaseURL=${hasBase} hasAPIKey=${hasKey}`)
+      } catch {}
+      // 关键前置检查：独立 provider 依赖把请求重定向到 opencode 的真实 endpoint。
+      // 若 opencode 未暴露可用的 baseURL（内置聚合器常以会话凭据传输，而非
+      // 用户可见的 baseURL/apiKey），重定向无处可去——显式告警，绝不静默
+      // 把请求发进不可达的占位 baseURL（那会被误读成"所有免费模型都挂"）。
+      if (!targetSettings?.baseURL) {
+        log(`SEPARATE_PROVIDER_NO_TARGET providerID=${providerID}; opencode aggregator exposes no reachable baseURL — requests to this provider will fail. Remove providerID (use legacy opencode registration) or point it at a real OpenAI-compatible endpoint.`)
+      }
+      if (typeof ctx.provider?.transform === "function") {
+        await ctx.provider.transform((editor) => {
+          if (typeof editor.get === "function" && editor.get(providerID)) return
+          editor.add({
+            info: {
+              id: providerID,
+              name: "Free Rotate",
+              activation: "enabled",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: "http://127.0.0.1:1/v1" },
+              integrationID: providerID,
+            },
+            models: [],
+          })
+        })
+      }
+    }
+
     // Register all opt-in aliases only when the provider is available; never alter the default.
     if (typeof ctx.model?.transform === "function") {
       let skipped = null
@@ -1068,18 +1139,18 @@ export default {
       try {
         await ctx.model.transform((editor) => {
           ran = true
-          if (!editor.provider.get("opencode")) {
+          if (!editor.provider.get(regProvider)) {
             skipped = "provider-unavailable"
             return
           }
           for (const alias of aliases) {
             // 绝不把零价虚拟别名覆盖到已存在的真实模型上：否则 hook 失效时可能按真实价计费。
-            if (editor.get("opencode", alias.id)) continue
-            editor.update("opencode", alias.id, (model) => {
+            if (editor.get(regProvider, alias.id)) continue
+            editor.update(regProvider, alias.id, (model) => {
               // 写全 Model.Info 必填字段；价签显式列出全部已知计价字段，避免缺失被当成免费。
               model.id = alias.id
               model.modelID = alias.id
-              model.providerID = "opencode"
+              model.providerID = regProvider
               model.name = alias.context ? `Free Rotate ${alias.context >= 1_000_000 ? "1M" : `${Math.round(alias.context / 1000)}K`}` : "Free Rotate"
               model.type = "chat"
               // 宿主按"选中模型"的能力决定附件能否随请求发送：别名必须声明全部类型，
@@ -1788,7 +1859,7 @@ export default {
           return
         }
 
-        const req = event.request
+        let req = event.request
         const now = Date.now()
         const key = pendingKey(event.sessionID, event.kind)
         refreshCooldowns(now)
@@ -1845,6 +1916,33 @@ export default {
         const headers = new Headers(req.headers)
         headers.delete("content-length")
         headers.delete("content-encoding") // 重写后的 body 是未压缩 JSON
+
+        // 独立 provider 时把请求重定向到 opencode 聚合器的真实 endpoint。
+        // 虚拟模型在 opencode SDK 下注册的占位 baseURL（127.0.0.1:1）不可达，
+        // 必须改到 opencode 的 settings.baseURL 才能到达实际网关。
+        if (providerID && targetSettings?.baseURL) {
+          const original = new URL(req.url)
+          const upstream = new URL(targetSettings.baseURL)
+          // 只替换 origin（协议 + 主机 + 端口），保留原始路径
+          const targetUrl = `${upstream.origin}${original.pathname}`
+          if (targetSettings.apiKey) {
+            headers.set("authorization", `Bearer ${targetSettings.apiKey}`)
+          }
+          req = new Request(targetUrl, { method: req.method, headers, body: await req.clone().text(), signal: req.signal })
+        } else if (providerID) {
+          // 独立 provider 已启用但重定向目标缺失：显式失败，绝不把请求发进
+          // 不可达的占位 baseURL（那会被误判为"所有免费模型都挂"）。
+          log(`SEPARATE_PROVIDER_UNREACHABLE kind=${event.kind}; providerID=${providerID} has no reachable opencode endpoint — failing fast`)
+          try {
+            event.response = noFreeModelResponse(
+              `The separate provider "${providerID}" has no reachable target. The opencode aggregator did not expose a baseURL the plugin can redirect to. Remove "providerID" from free-rotate config (fall back to opencode registration) and retry.`,
+            )
+          } catch (e) {
+            log(`SEPARATE_PROVIDER_UNREACHABLE_FAIL ${e?.message ?? e}`)
+          }
+          return
+        }
+
         event.request = new Request(req.url, { method: req.method, headers, body: JSON.stringify(body), signal: req.signal })
 
         // 新请求开始时丢弃上一轮已成功、仅用于流内 retry 的窗口记录，避免它们
@@ -1876,7 +1974,7 @@ export default {
         if (event.kind !== "title") sticky.set(event.sessionID, { model: choice.id, at: Date.now() })
         log(`REQ kind=${event.kind} media=${mediaLabel(media)} need=${need} -> ${choice.id} (${choice.why})`)
       },
-      { providerID: "opencode" },
+      { providerID: regProvider },
     )
 
     await ctx.session.hook(
@@ -1943,13 +2041,13 @@ export default {
         }
         handleHostPath(event, rec, cls, key)
       },
-      { providerID: "opencode" },
+      { providerID: regProvider },
     )
 
     await ctx.session.hook(
       "retry",
       (event) => {
-        if (event.model.providerID !== "opencode" || !aliasIDs.has(event.model.id)) return
+        if (event.model.providerID !== regProvider || !aliasIDs.has(event.model.id)) return
         const e = event.error
         const status = e.status ?? 0
         // 插件自己合成的失败（无可用免费模型 / 续写门）不可重试。宿主会按消息
@@ -2027,7 +2125,7 @@ export default {
           event.decision = { retry: true, delay: cfg.retryDelayMs }
         }
       },
-      { providerID: "opencode" },
+      { providerID: regProvider },
     )
 
     return () => {
