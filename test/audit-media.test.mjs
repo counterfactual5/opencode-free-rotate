@@ -149,7 +149,7 @@ test("冷启动：宿主在目录构建时才应用回调，插件主动触发�
   }
   const live = await env.start()
   assert.ok(listCalls >= 1, "setup triggers an early catalog build")
-  assert.match(logText(env), /REGISTER_OK free-rotate; alias created by an early catalog build/)
+  assert.match(logText(env), /REGISTER_OK free-rotate; alias\(es\) created by an early catalog build/)
   await live.dispose?.()
 })
 

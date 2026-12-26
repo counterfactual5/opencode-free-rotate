@@ -13,6 +13,10 @@ import path from "path"
 // 只有一种路由策略（健康感知轮询）；prefer 只是同健康档内的排序提示。
 const DEFAULTS = {
   autoModelID: "free-rotate",
+  // 可选：多个虚拟别名共享同一个免费池，各自声明不同的上下文/输出上限。
+  // 每个条目：{ id: "free-rotate-200k", context: 200_000 }
+  // 不填 aliases 时自动从 autoModelID 生成单条默认值。
+  aliases: [],
   shortCooldownMs: 5 * 60_000,
   freeLimitCooldownMs: 60 * 60_000,
   retryDelayMs: 300,
@@ -951,11 +955,13 @@ const mergeTimestamps = (disk, mem) => {
 // - 目录状态（active / alpha / beta / deprecated）不是过滤条件：beta 免费模型
 //   同样可用（例如 subq 有独立的每日限额）；已下线模型返回 410 时按不可用
 //   冷却并轮换。宿主层面禁用（enabled !== true）的仍然排除。
-export const isFreeModel = (m, autoModelID, exclude) =>
+// isFreeModel(m, aliasIDs, exclude):
+// aliasIDs 是 Set（所有虚拟别名 id 的集合），exclude 是真实模型 id 数组。
+export const isFreeModel = (m, aliasIDs, exclude) =>
   m?.providerID === "opencode" &&
   typeof m.id === "string" &&
   m.id.length > 0 &&
-  m.id !== autoModelID &&
+  !(aliasIDs instanceof Set ? aliasIDs.has(m.id) : m.id === aliasIDs) &&
   m.enabled === true &&
   !exclude.includes(m.id) &&
   Array.isArray(m.cost) &&
@@ -1011,6 +1017,20 @@ export default {
         : DEFAULTS.unavailableCooldownMs,
     }
 
+    // 多别名：aliases 数组里每条 { id, context?, output? }。
+    // 未提供时退化为 [{ id: autoModelID }]；两个别名共享同一池（冷却、轮询、粘性），
+    // 区别仅在目录里声明的 limit.context（决定宿主按多大上限压缩 prompt）。
+    const aliases = Array.isArray(userCfg.aliases) && userCfg.aliases.length > 0
+      ? userCfg.aliases
+          .filter((a) => a && typeof a.id === "string" && a.id.length > 0)
+          .map((a) => ({
+            id: a.id,
+            context: Number(a.context) > 0 ? Number(a.context) : null,
+            output: Number(a.output) > 0 ? Number(a.output) : null,
+          }))
+      : [{ id: cfg.autoModelID, context: null, output: null }]
+    const aliasIDs = new Set(aliases.map((a) => a.id))
+
     // 日志只增不减会拖累磁盘：超过 1MB 时截断，保留最近一半。
     const trimLog = () => {
       const size = fs.statSync(logFile).size
@@ -1041,7 +1061,7 @@ export default {
     let catalog = null
     let catalogAt = 0
 
-    // Register an opt-in alias only when the provider is available; never alter the default.
+    // Register all opt-in aliases only when the provider is available; never alter the default.
     if (typeof ctx.model?.transform === "function") {
       let skipped = null
       let ran = false
@@ -1052,59 +1072,60 @@ export default {
             skipped = "provider-unavailable"
             return
           }
-          // 绝不把零价虚拟别名覆盖到已存在的真实模型上：否则 hook 失效时可能按真实价计费。
-          if (editor.get("opencode", cfg.autoModelID)) {
-            skipped = "existing-model"
-            return
+          for (const alias of aliases) {
+            // 绝不把零价虚拟别名覆盖到已存在的真实模型上：否则 hook 失效时可能按真实价计费。
+            if (editor.get("opencode", alias.id)) continue
+            editor.update("opencode", alias.id, (model) => {
+              // 写全 Model.Info 必填字段；价签显式列出全部已知计价字段，避免缺失被当成免费。
+              model.id = alias.id
+              model.modelID = alias.id
+              model.providerID = "opencode"
+              model.name = alias.context ? `Free Rotate ${alias.context >= 1_000_000 ? "1M" : `${Math.round(alias.context / 1000)}K`}` : "Free Rotate"
+              model.type = "chat"
+              // 宿主按"选中模型"的能力决定附件能否随请求发送：别名必须声明全部类型，
+              // 否则 pdf/音视频在插件看到之前就被宿主折成注记。插件自己负责按能力路由与降级。
+              model.capabilities = { tools: true, input: ["text", "image", "pdf", "audio", "video"], output: ["text"] }
+              // 虚拟别名只提供三档：none（尽量不思考）、medium、max。
+              // 注意：实际暴露的档位以配置里的模型条目为准，这里与之保持一致。
+              model.variants = [
+                { id: "none", settings: { reasoningEffort: "none" } },
+                { id: "medium", settings: { reasoningEffort: "medium" } },
+                { id: "max", settings: { reasoningEffort: "max" } },
+              ]
+              model.time = { released: 0 }
+              model.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
+              model.status = "active"
+              model.enabled = true
+              // 显式 context 上限的别名（如 200k）始终按该上限声明，宿主据此压缩 prompt；
+              // 无显式上限的别名动态匹配免费池中最大可用上下文。
+              const poolMax = (catalog || []).reduce((m, x) => Math.max(m, x.context ?? 0), 0)
+              const poolOut = (catalog || []).reduce((m, x) => Math.max(m, x.output ?? 0), 0)
+              model.limit = {
+                context: alias.context ?? (poolMax > 0 ? poolMax : 1_048_576),
+                output: alias.output ?? (poolOut > 0 ? poolOut : 131_072),
+              }
+            })
           }
-          editor.update("opencode", cfg.autoModelID, (model) => {
-            // 写全 Model.Info 必填字段；价签显式列出全部已知计价字段，避免缺失被当成免费。
-            model.id = cfg.autoModelID
-            model.modelID = cfg.autoModelID
-            model.providerID = "opencode"
-            model.name = "Free Rotate"
-            model.type = "chat"
-            // 宿主按"选中模型"的能力决定附件能否随请求发送：别名必须声明全部类型，
-            // 否则 pdf/音视频在插件看到之前就被宿主折成注记。插件自己负责按能力路由与降级。
-            model.capabilities = { tools: true, input: ["text", "image", "pdf", "audio", "video"], output: ["text"] }
-            // 虚拟别名只提供三档：none（尽量不思考）、medium、max。
-            // 注意：实际暴露的档位以配置里的模型条目为准，这里与之保持一致。
-            model.variants = [
-              { id: "none", settings: { reasoningEffort: "none" } },
-              { id: "medium", settings: { reasoningEffort: "medium" } },
-              { id: "max", settings: { reasoningEffort: "max" } },
-            ]
-            model.time = { released: 0 }
-            model.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }]
-            model.status = "active"
-            model.enabled = true
-            // 动态匹配免费池中最大可用上下文和输出上限，不再硬编码 200k
-            const freeModelsForLimit = catalog || []
-            const maxCtx = freeModelsForLimit.reduce((max, x) => Math.max(max, x.context ?? 0), 0)
-            const maxOut = freeModelsForLimit.reduce((max, x) => Math.max(max, x.output ?? 0), 0)
-            model.limit = {
-              context: maxCtx > 0 ? maxCtx : 1_048_576,
-              output: maxOut > 0 ? maxOut : 131_072,
-            }
-          })
         })
         // 回调可能被宿主延迟到目录构建时才执行：日志如实反映"已执行 / 已跳过 / 待执行"。
+        const ids = aliases.map((a) => a.id).join(",")
         if (skipped) log(`REGISTER_SKIP ${skipped}`)
-        else if (ran) log(`REGISTER_OK ${cfg.autoModelID}`)
-        else log(`REGISTER_PENDING ${cfg.autoModelID}; alias is created when the host applies the transform`)
+        else if (ran) log(`REGISTER_OK ${ids}`)
+        else log(`REGISTER_PENDING ${ids}; alias(es) created when the host applies the transform`)
       } catch (e) {
         log(`REGISTER_ERROR ${e?.message ?? e}`)
       }
       // 宿主把 transform 回调延迟到目录构建时执行。冷启动时若宿主先解析 agent 的模型、
       // 后构建目录，agents.*.model = opencode/free-rotate 会因别名尚不存在而回退到父会话
       // 模型。这里主动触发一次目录构建，让别名尽早进入目录；拿不到就按原样等待宿主。
+      const aliasIDsLog = aliases.map((a) => a.id).join(",")
       if (!ran && typeof ctx.model?.list === "function") {
         try {
           await ctx.model.list()
-          if (ran && !skipped) log(`REGISTER_OK ${cfg.autoModelID}; alias created by an early catalog build`)
-          else if (!ran) log(`REGISTER_PENDING ${cfg.autoModelID}; early catalog build did not apply the transform`)
+          if (ran && !skipped) log(`REGISTER_OK ${aliasIDsLog}; alias(es) created by an early catalog build`)
+          else if (!ran) log(`REGISTER_PENDING ${aliasIDsLog}; early catalog build did not apply the transform`)
         } catch (e) {
-          log(`REGISTER_PENDING ${cfg.autoModelID}; early catalog build failed: ${e?.message ?? e}`)
+          log(`REGISTER_PENDING ${aliasIDsLog}; early catalog build failed: ${e?.message ?? e}`)
         }
       }
     }
@@ -1130,7 +1151,7 @@ export default {
         return []
       }
       catalog = list
-        .filter((m) => isFreeModel(m, cfg.autoModelID, cfg.exclude))
+        .filter((m) => isFreeModel(m, aliasIDs, cfg.exclude))
         .map((m) => ({
           id: m.id,
           context: Number(m.limit?.context) > 0 ? Number(m.limit.context) : null,
@@ -1309,17 +1330,20 @@ export default {
     // 视觉硬闸门：图片和无法确认的未知二进制（document）只发给声明了 image 的模型——
     // 纯文本模型会整单拒绝，宿主也不会替它们降级（fail closed）。
     const needsVision = (media) => media.image || media.document > 0
-    const eligible = (m, media, need) => {
+    // aliasCtx: 显式上下文上限（如 200k 别名 → 200_000）。阈值取 min(need+reserve, aliasCtx)，
+    // 避免小窗别名对 200K 池子要求 232K 窗口导致全部 200K 模型被过滤。
+    const eligible = (m, media, need, aliasCtx = null) => {
       if (needsVision(media) && !m.vision) return false
       // 上下文未知（null/0）不能当作无限窗口放行：无法确认装得下就不选。
       if (need > 0) {
         if (!(Number(m.context) > 0)) return false
-        if (m.context < need + cfg.contextReserve) return false
+        const threshold = aliasCtx ? Math.min(need + cfg.contextReserve, aliasCtx) : need + cfg.contextReserve
+        if (m.context < threshold) return false
       }
       return true
     }
 
-    const pick = (models, sessionID, media, need, kind, needDegraded = need) => {
+    const pick = (models, sessionID, media, need, kind, needDegraded = need, aliasCtx = null) => {
       const now = Date.now()
       const isTitle = kind === "title"
       // prefer 只是同健康档内的排序提示（不是独立策略）。
@@ -1337,7 +1361,7 @@ export default {
         return okAt > 0 ? 0 : 1
       }
       const notCooling = (m) => !(cooldown.get(m.id)?.until > now)
-      let fits = models.filter((m) => eligible(m, media, need))
+      let fits = models.filter((m) => eligible(m, media, need, aliasCtx))
       let okAll = fits.filter(notCooling)
       // 能力优先：有支持所需附件类型的可用模型时只在它们里面选；没有才降级到其余模型
       // （降级由 applyChoice 把附件替换成可执行的说明）。
@@ -1345,7 +1369,7 @@ export default {
       if (!capable.length && needDegraded < need) {
         // 没有支持所需附件的模型：请求必然被降级，窗口过滤应按降级后的尺寸算，
         // 否则大 PDF 会被当成谁都装不下而走溢出交接（绕过轮询与内部重试）。
-        fits = models.filter((m) => eligible(m, media, needDegraded))
+        fits = models.filter((m) => eligible(m, media, needDegraded, aliasCtx))
         okAll = fits.filter(notCooling)
       }
       const ok = capable.length ? capable : okAll
@@ -1651,7 +1675,7 @@ export default {
         }
         // 内部重试的每一跳都强制读盘：别的进程刚写入的冷却/恢复必须立刻可见（最多十次小文件读取）。
         refreshCooldowns(Date.now(), true)
-        const choice = pick(models, sessionID, template.media, template.need, kind, template.needDegraded)
+        const choice = pick(models, sessionID, template.media, template.need, kind, template.needDegraded, template.aliasContext)
         if (!choice) break
         if (choice.overflow) {
           // 没有装得下的候选：溢出是宿主"故意发出去触发压缩"的交接路径，
@@ -1744,6 +1768,7 @@ export default {
       "http.request",
       async (event) => {
         let body
+        let activeAlias
         try {
           if (event.request.method !== "POST") return
           // OpenCode 2.4+ 会 gzip 压缩 provider 请求体；先解压再解析。
@@ -1756,7 +1781,8 @@ export default {
             text = await event.request.clone().text()
           }
           body = JSON.parse(text)
-          if (body?.model !== cfg.autoModelID) return
+          if (!aliasIDs.has(body?.model)) return
+          activeAlias = aliases.find((a) => a.id === body.model) ?? aliases[0]
         } catch (e) {
           log(`REQ_READ_ERROR ${e?.message ?? e}`)
           return
@@ -1790,7 +1816,7 @@ export default {
           return
         }
         const models = await getFreeModels()
-        const choice = pick(models, event.sessionID, media, need, event.kind, needDegraded)
+        const choice = pick(models, event.sessionID, media, need, event.kind, needDegraded, activeAlias.context)
         if (!choice) {
           // 失败关闭，但不再静默：原请求体不改写（虚拟模型名不会落到任何真实模型），
           // 由插件合成一条明确的错误直接短路。详见 noFreeModelMessage。
@@ -1840,6 +1866,7 @@ export default {
             need,
             needDegraded,
             media,
+            aliasContext: activeAlias.context,
             requestedVariant: event.model?.variant ?? null,
             signal: req.signal,
           },
@@ -1922,7 +1949,7 @@ export default {
     await ctx.session.hook(
       "retry",
       (event) => {
-        if (event.model.providerID !== "opencode" || event.model.id !== cfg.autoModelID) return
+        if (event.model.providerID !== "opencode" || !aliasIDs.has(event.model.id)) return
         const e = event.error
         const status = e.status ?? 0
         // 插件自己合成的失败（无可用免费模型 / 续写门）不可重试。宿主会按消息

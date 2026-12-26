@@ -1,5 +1,21 @@
 # TODO
 
+## v0.5.5 已实现（待发布）：多别名共享免费池
+
+- 新增可选配置 `aliases`（数组，每项 `{ id, context?, output? }`）：多个虚拟别名
+  共享同一免费池（冷却、轮询、粘性、健康记忆），各自声明目录里的 `limit.context`。
+  不填时退化为 `[{ id: autoModelID }]`。
+- 典型用法：保留 `free-rotate`（动态取池中最大窗口，如 1M），再加
+  `free-rotate-200k`（`context: 200000`），让宿主对小模型回退场景按 200K 压缩，
+  而不是总是按 1M。
+- 200K 别名路由阈值取 `min(need + contextReserve, aliasContext)`，避免 200K 池子
+  里的模型因为要求 `need + 32K` 窗口而被全部过滤。
+- 内部重试模板携带 `aliasContext`，每一跳沿用同一上限；`isFreeModel` 接受别名
+  id 集合（字符串向后兼容）；响应/重试钩子用 `aliasIDs.has` 识别所有别名。
+- 注册日志改用合并 id 列表（`REGISTER_OK free-rotate,free-rotate-200k`）；单个
+  别名时与旧日志兼容。回归测试 `test/multi-alias.test.mjs`（8 条，5 条在无此
+  改动时失败）。
+
 ## v0.5.4 已实现（待发布）：冷启动时别名尽早注册
 
 - 宿主把 `model.transform` 回调延迟到目录构建时执行。冷启动若宿主先解析 agent 的模型，

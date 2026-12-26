@@ -289,6 +289,30 @@ are set at registration and are not refreshed when the pool or cooldowns change.
 Existing numeric request output limits are reduced if they exceed the chosen
 model's known output limit; smaller or missing limits are left unchanged.
 
+### Multiple aliases (`aliases`)
+
+By default the plugin registers one virtual model (`free-rotate`). You can
+register additional aliases that share the same free pool, cooldowns, round-robin
+ring, and stickiness, but declare a smaller context limit so the host compacts
+earlier:
+
+```json
+{
+  "aliases": [
+    { "id": "free-rotate" },
+    { "id": "free-rotate-200k", "context": 200000 }
+  ]
+}
+```
+
+Each entry needs an `id`; `context` and `output` are optional. Without `context`
+an alias advertises the largest context in the current pool; with `context` the
+limit is fixed (name shows e.g. `Free Rotate 200K`). Routing on a capped alias
+uses `min(need + contextReserve, context)` as the fit threshold, so 200K pool
+models are not filtered out for a 200K alias. If the request still exceeds every
+candidate, the overflow hand-off (host compaction) applies as usual. Omitting
+`aliases` falls back to a single `{ "id": autoModelID }`.
+
 `unavailableCooldownMs` must be a positive finite number; invalid values use
 the 30-minute default. This is the initial duration, capped at 24 hours; each
 subsequent unavailable failure after expiry doubles it, up to 24 hours. Failures
@@ -303,8 +327,8 @@ message in plain text or a JSON `error.message`; generic status codes and
 undocumented error codes alone are not treated as model failures.
 
 Other keys: `autoModelID` (the virtual model id, default `free-rotate`),
-`shortCooldownMs`, `freeLimitCooldownMs`, `retryDelayMs`, `contextReserve`,
-`catalogTtlMs`, `prefer`, `exclude`.
+`aliases`, `shortCooldownMs`, `freeLimitCooldownMs`, `retryDelayMs`,
+`contextReserve`, `catalogTtlMs`, `prefer`, `exclude`.
 
 ## Install
 
@@ -324,7 +348,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.4'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.5'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 
