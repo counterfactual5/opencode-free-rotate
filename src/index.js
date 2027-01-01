@@ -17,10 +17,11 @@ const DEFAULTS = {
   // 每个条目：{ id: "free-rotate-200k", context: 200_000 }
   // 不填 aliases 时自动从 autoModelID 生成单条默认值。
   aliases: [],
-  // 可选：虚拟模型所属的 provider 名（taskfit 同款模式）。
+  // 可选：虚拟模型所属的 provider 名。
   // 空字符串 = 沿用旧行为（注册在 opencode provider 下）。
-  // 非空 = 通过 ctx.provider.transform 创建独立 provider，请求在 hook 里
-  // 拦截后重定向到 opencode 聚合器的 endpoint。
+  // 非空 = 通过 ctx.provider.transform 创建独立 provider：条目直指 opencode
+  // 聚合器的真实 endpoint 并声明 integrationID "opencode"，宿主照常注入官方
+  // 认证；插件不做任何重定向（v0.5.9 起）。
   providerID: "",
   shortCooldownMs: 5 * 60_000,
   freeLimitCooldownMs: 60 * 60_000,
