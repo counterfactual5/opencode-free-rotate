@@ -55,7 +55,8 @@ for the Git release and local-directory options.
   in both the response and retry hooks: a response or retry error whose text
   contains `FreeUsageLimit` or `Free usage limit` (some models answer 400,
   others 429) is treated as a free limit — the model is cooled until
-  `Retry-After` or the next UTC midnight and demoted. A plain HTTP 429 without
+  `Retry-After` or, when the gateway sends none, until the earlier of the next
+  UTC midnight and `freeLimitCooldownMs`, and demoted. A plain HTTP 429 without
   that text is cooled until `Retry-After` or `freeLimitCooldownMs` and is not
   demoted.
 - Reasoning tiers: the alias offers three tiers, `none`, `medium` and `max`. A

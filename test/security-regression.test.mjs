@@ -615,12 +615,13 @@ test("响应 400 Free usage limit：按额度耗尽冷却并轮换（不是泛�
   await live.dispose?.()
 })
 
-test("响应 400 Free usage limit 无 Retry-After：冷却到下一个 UTC 零点，并记入垫底", async (t) => {
+test("响应 400 Free usage limit 无 Retry-After：冷却到 min(下一个 UTC 零点, freeLimitCooldownMs)，并记入垫底", async (t) => {
   const env = isolate(t, {
     config: { explore: 0, prefer: ["alpha-free", "beta-free"] },
     models: [model("alpha-free"), model("beta-free")],
   })
   const live = await env.start()
+  const started = Date.now()
   await request(live.hooks, { sessionID: "fl-midnight" })
   await respond(live.hooks, { sessionID: "fl-midnight", status: 400, body: FREE_LIMIT_400 })
 
@@ -628,7 +629,13 @@ test("响应 400 Free usage limit 无 Retry-After：冷却到下一个 UTC 零�
   assert.ok(cooled, "cooled even without Retry-After")
   const now = new Date()
   const midnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)
-  assert.ok(Math.abs(cooled.until - midnight) < 2_000, "falls back to the next UTC midnight")
+  // v0.5.10 起以配置值为上限（默认 1h）：不再无条件冷却到下一个 UTC 零点
+  // （那会让一次额度报错把模型停最长近 24h，盖掉用户的 freeLimitCooldownMs）。
+  const capped = Math.min(midnight, started + 60 * 60_000)
+  assert.ok(
+    Math.abs(cooled.until - capped) < 2_000,
+    `cools until min(next UTC midnight, freeLimitCooldownMs); got ${new Date(cooled.until).toISOString()}, expected ${new Date(capped).toISOString()}`,
+  )
   // 垫底记忆落盘：健康环会把它排到最后。
   const rr = JSON.parse(fs.readFileSync(path.join(env.stateDir, "free-rotate.round-robin.json"), "utf8"))
   assert.ok(rr.failAt?.["alpha-free"] > 0, "the failure is persisted as health memory")
@@ -670,7 +677,7 @@ test("响应钩子读所有非 2xx 的响应体：403/500 上的额度耗尽文�
     const rec = readCooldowns(path.join(env.stateDir, "free-rotate.cooldowns.json")).get("alpha-free")
     assert.ok(rec, `${status} with quota text must cool the model`)
     assert.equal(rec.reason, "FreeUsageLimit", `${status} with quota text must not be treated as a plain client/server error`)
-    assert.ok(rec.until > Date.now() + 60_000, "quota cooldown falls back to the next UTC midnight")
+    assert.ok(rec.until > Date.now() + 60_000, "quota cooldown uses freeLimitCooldownMs (capped by the next UTC midnight)")
     await live.dispose?.()
   }
 })

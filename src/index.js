@@ -1672,10 +1672,15 @@ export default {
       if (status === 429 || freeLimit) {
         // 普通 429 用配置里的限流冷却（与 retry hook 一致），理由统一为 rate-limit。
         const retryAfter = parseRetryAfter(retryAfterHeader)
+        // 额度耗尽且网关没给 Retry-After：v0.5.9 及以前冷却到下一个 UTC 午夜
+        // （最长近 24h），会盖掉用户配置的 freeLimitCooldownMs——一次额度报错就能
+        // 把模型停一整天。现在以配置值为上限：min(下一个 UTC 午夜, now + 配置值)。
+        // 网关给了 Retry-After 时仍以网关为准。
+        const configured = Date.now() + cfg.freeLimitCooldownMs
         return {
           type: freeLimit ? "free-limit" : "rate-limit",
           status,
-          until: retryAfter ?? (freeLimit ? nextUtcMidnight() : Date.now() + cfg.freeLimitCooldownMs),
+          until: retryAfter ?? (freeLimit ? Math.min(nextUtcMidnight(), configured) : configured),
         }
       }
       if ((status === 400 || status === 410) && classifyProviderError(message) === "model-unavailable") return { type: "unavailable", status }
@@ -2102,7 +2107,8 @@ export default {
           rec.done = true
           removePending(key, rec)
           if (status === 429 || freeLimit) {
-            const until = errorRetryAfter(e) ?? (freeLimit ? nextUtcMidnight() : Date.now() + cfg.freeLimitCooldownMs)
+            const configured = Date.now() + cfg.freeLimitCooldownMs
+            const until = errorRetryAfter(e) ?? (freeLimit ? Math.min(nextUtcMidnight(), configured) : configured)
             setCooldown(rec.model, until, freeLimit ? "FreeUsageLimit" : "rate-limit")
           } else if (status >= 500) {
             setCooldown(rec.model, Date.now() + cfg.shortCooldownMs, `http-${status}`)
