@@ -330,16 +330,26 @@ your virtual models appear in their own group in the model picker:
 ```
 
 When `providerID` is set, the plugin creates a separate provider via
-`ctx.provider.transform` (same pattern as taskfit) and registers the aliases
-under it. Requests to the virtual models are intercepted in the `http.request`
-hook and redirected to the `opencode` aggregator's endpoint (fetched via
-`ctx.provider.get({ providerID: "opencode" })`). The redirect rewrites the
-placeholder base path (`/v1`) to the target's full base path (e.g.
-`https://opencode.ai/inference/openai/v1`), copies the target provider's
-`headers` (such as `x-opencode-org-id`, which is what the gateway actually
-authenticates), and drops any stale `Authorization` header when the target has
-no `apiKey`. If the aggregator exposes no `baseURL`, the plugin fails fast with
-a clear error instead of sending requests to the dead placeholder URL.
+`ctx.provider.transform` and registers the aliases under it. The provider entry
+points **directly at the `opencode` aggregator's real endpoint** (read from
+`ctx.provider.get({ providerID: "opencode" })`: `settings.baseURL` plus its
+`headers`, e.g. `x-opencode-org-id`) and declares `integrationID: "opencode"`.
+Because it is an instance of the `opencode` integration, the host attaches its
+official credentials (session bearer token, `x-opencode-client`, session
+affinity headers) to every request, so the free allowance is identical to
+picking a free model in the picker. The plugin never rewrites the URL and never
+touches auth headers — it only swaps the model name in the request body.
+
+If the aggregator exposes no `baseURL`, the plugin logs
+`SEPARATE_PROVIDER_NO_TARGET` and falls back to legacy registration under
+`opencode`: aliases keep working, they just lose their own picker group.
+
+> v0.5.6–v0.5.8 used a placeholder `baseURL` plus a URL rewrite in the
+> `http.request` hook. That path could only send `x-opencode-org-id`, which the
+> gateway treats as a non-official client: the allowance is tiny, and after a
+> few dozen requests every model returns `FreeUsageLimit` while the same models
+> still work in the picker. v0.5.9 replaces it with the canonical instance
+> described above.
 
 The `providerID` must be a non-empty string. When empty or omitted, aliases are
 registered under `opencode` (legacy behavior).
@@ -348,9 +358,9 @@ registered under `opencode` (legacy behavior).
 are treated as a persistent per-model unavailability: the model gets the
 unavailable cooldown ladder (30 min doubling to 24 h, 2 h health demotion) and
 internal retry rotates to the next free model instead of returning the hard
-error. Gateway auth headers are also cached in the plugin's state directory,
-so a service instance whose `provider.get` omits them still redirects with
-the last known gateway headers.
+error. Gateway headers are also cached in the plugin's state directory, so a
+service instance whose `provider.get` omits them still creates the provider
+entry with the last known gateway headers.
 
 `unavailableCooldownMs` must be a positive finite number; invalid values use
 the 30-minute default. This is the initial duration, capped at 24 hours; each
@@ -387,7 +397,7 @@ files live in `$XDG_STATE_HOME/opencode/free-rotate`.
 ## Distribution (Git)
 
 Install a pinned release with
-`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.8'`.
+`opencode plugin add 'github:counterfactual5/opencode-free-rotate#v0.5.9'`.
 The npm package remains private and is not published. Prefer a pinned revision
 to automatic updates, and review provider limitations before use.
 

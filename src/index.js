@@ -1073,11 +1073,11 @@ export default {
     let catalogAt = 0
 
     // 独立 provider（taskfit 同款）：创建后请求在 hook 里拦截并重定向到 opencode 端点。
-    const regProvider = providerID || "opencode"
+    let regProvider = providerID || "opencode"
     let targetSettings = null
     let targetHeaders = null
     if (providerID) {
-      // 拿到 opencode 聚合器的 endpoint（baseURL/apiKey/认证头）用于重定向。
+      // 拿到 opencode 聚合器的真实 endpoint（baseURL + 网关头），独立 provider 直接指向它。
       let rawInfo = null
       try {
         rawInfo = await ctx.provider?.get?.({ providerID: "opencode" })
@@ -1089,15 +1089,14 @@ export default {
       const s2 = rawInfo?.data?.settings ?? null
       targetSettings = s1 ?? s2 ?? null
       // 网关认证头（如 x-opencode-org-id）可能挂在 provider 顶层或 settings 里。
-      // 实测 opencode 网关只认这个头：带宿主 Bearer key 反而 401，所以重定向时
-      // 必须原样带上目标 provider 的 headers。
+      // 独立 provider 的条目必须原样带上它，否则宿主注入的官方认证缺少组织标识。
       const h1 = rawInfo?.headers ?? null
       const h2 = rawInfo?.data?.headers ?? null
       const h3 = s1?.headers ?? null
       targetHeaders = h1 ?? h2 ?? h3
       // 网关认证头（x-opencode-org-id）不一定出现在每个服务实例的 provider.get 里
       // （实测：长驻实例带、部分新起实例不带）。把最近一次确认到的头持久化到
-      // 本地状态目录：当前实例缺头时回退用缓存，避免重定向丢掉网关凭据 401。
+      // 本地状态目录：当前实例缺头时回退用缓存，避免独立 provider 缺少组织标识。
       // 只存键名→值的小 JSON，0600 权限，与冷却/轮询状态文件同目录同策略。
       const targetHeadersFile = path.join(stateDir, "free-rotate.target-headers.json")
       try {
@@ -1108,7 +1107,7 @@ export default {
           try { cached = JSON.parse(fs.readFileSync(targetHeadersFile, "utf8")).headers } catch {}
           if (cached && typeof cached === "object" && Object.keys(cached).length > 0) {
             targetHeaders = cached
-            log(`SEPARATE_PROVIDER_HEADERS_CACHED providerID=${providerID}; current provider.get() has no auth headers — redirecting with cached gateway headers [${Object.keys(cached).join("|")}]`)
+            log(`SEPARATE_PROVIDER_HEADERS_CACHED providerID=${providerID}; current provider.get() has no gateway headers — using cached ones for the provider entry [${Object.keys(cached).join("|")}]`)
           }
         }
       } catch (e) {
@@ -1135,14 +1134,12 @@ export default {
         const headerKeys = targetHeaders && typeof targetHeaders === "object" ? Object.keys(targetHeaders).join("|") : ""
         log(`SEPARATE_PROVIDER_PROBE providerID=${providerID} getShape=${describe(rawInfo)} settingsShape={${describe(targetSettings)?.slice(1, -1)?.replace(/"(apiKey|token|authorization|cookie)":"string"/g, '"$1":"<redacted>"')}} hasBaseURL=${hasBase} hasAPIKey=${hasKey} headers=[${headerKeys}]`)
       } catch {}
-      // 关键前置检查：独立 provider 依赖把请求重定向到 opencode 的真实 endpoint。
-      // 若 opencode 未暴露可用的 baseURL（内置聚合器常以会话凭据传输，而非
-      // 用户可见的 baseURL/apiKey），重定向无处可去——显式告警，绝不静默
-      // 把请求发进不可达的占位 baseURL（那会被误读成"所有免费模型都挂"）。
+      // 独立 provider 必须能直连 opencode 的真实 endpoint。拿不到 baseURL 时退回
+      // legacy（别名挂回 opencode provider）：功能保持可用，只是失去独立分组。
       if (!targetSettings?.baseURL) {
-        log(`SEPARATE_PROVIDER_NO_TARGET providerID=${providerID}; opencode aggregator exposes no reachable baseURL — requests to this provider will fail. Remove providerID (use legacy opencode registration) or point it at a real OpenAI-compatible endpoint.`)
-      }
-      if (typeof ctx.provider?.transform === "function") {
+        log(`SEPARATE_PROVIDER_NO_TARGET providerID=${providerID}; opencode aggregator exposes no baseURL — falling back to legacy registration under "opencode" (aliases stay functional but lose their own picker group). Remove "providerID" from the plugin config to silence this.`)
+        regProvider = "opencode"
+      } else if (typeof ctx.provider?.transform === "function") {
         await ctx.provider.transform((editor) => {
           if (typeof editor.get === "function" && editor.get(providerID)) return
           editor.add({
@@ -1151,8 +1148,16 @@ export default {
               name: "Free Rotate",
               activation: "enabled",
               package: "@opencode/ai/providers/openai-compatible",
-              settings: { baseURL: "http://127.0.0.1:1/v1" },
-              integrationID: providerID,
+              // baseURL 直接指向真实网关，**不做任何重定向**；integrationID 声明为
+              // opencode，宿主就会像对待内置 provider 一样给这个实例注入官方认证
+              // （会话 Bearer + x-opencode-client + 会话亲和头），免费额度与在 picker
+              // 里直接选免费模型完全一致（实测 10/10 可用）。
+              // 反例（v0.5.6–v0.5.8）：占位 baseURL + http.request 里改写 URL 的重定向
+              // 方案只能带 x-opencode-org-id，网关把这类请求当"非官方客户端"，免费
+              // 额度极小——几十条请求后整个池子就全部 FreeUsageLimit。
+              settings: { baseURL: targetSettings.baseURL },
+              headers: targetHeaders && typeof targetHeaders === "object" ? targetHeaders : {},
+              integrationID: "opencode",
             },
             models: [],
           })
@@ -1949,47 +1954,9 @@ export default {
         headers.delete("content-length")
         headers.delete("content-encoding") // 重写后的 body 是未压缩 JSON
 
-        // 独立 provider 时把请求重定向到 opencode 聚合器的真实 endpoint。
-        // 虚拟模型在 opencode SDK 下注册的占位 baseURL（127.0.0.1:1/v1）不可达，
-        // 必须改到 opencode 的 settings.baseURL 才能到达实际网关。
-        if (providerID && targetSettings?.baseURL) {
-          const original = new URL(req.url)
-          const upstream = new URL(targetSettings.baseURL)
-          // 路径改写：把占位 baseURL 的 base path（注册占位 provider 时固定为
-          // /v1）整段换成目标的 base path。目标常带前缀（如
-          // https://opencode.ai/inference/openai/v1），只换 origin 会丢掉前缀打 404。
-          const placeholderBase = "/v1"
-          const targetBase = (upstream.pathname || "/").replace(/\/+$/, "")
-          let suffix = original.pathname
-          if (suffix.startsWith(placeholderBase)) suffix = suffix.slice(placeholderBase.length)
-          const targetUrl = `${upstream.origin}${targetBase}${suffix}`
-          // 认证：实测 opencode 网关只认目标 provider 的 headers（x-opencode-org-id），
-          // 携带宿主 Bearer key 反而 401；目标没有 apiKey 时必须先清掉旧凭据。
-          if (targetHeaders) {
-            for (const [hk, hv] of Object.entries(targetHeaders)) {
-              if (hv != null && hk) headers.set(hk, String(hv))
-            }
-          }
-          if (targetSettings.apiKey) {
-            headers.set("authorization", `Bearer ${targetSettings.apiKey}`)
-          } else {
-            headers.delete("authorization")
-            headers.delete("x-api-key")
-          }
-          req = new Request(targetUrl, { method: req.method, headers, body: await req.clone().text(), signal: req.signal })
-        } else if (providerID) {
-          // 独立 provider 已启用但重定向目标缺失：显式失败，绝不把请求发进
-          // 不可达的占位 baseURL（那会被误判为"所有免费模型都挂"）。
-          log(`SEPARATE_PROVIDER_UNREACHABLE kind=${event.kind}; providerID=${providerID} has no reachable opencode endpoint — failing fast`)
-          try {
-            event.response = noFreeModelResponse(
-              `The separate provider "${providerID}" has no reachable target. The opencode aggregator did not expose a baseURL the plugin can redirect to. Remove "providerID" from free-rotate config (fall back to opencode registration) and retry.`,
-            )
-          } catch (e) {
-            log(`SEPARATE_PROVIDER_UNREACHABLE_FAIL ${e?.message ?? e}`)
-          }
-          return
-        }
+        // 独立 provider 不需要任何 URL/认证改写：它的条目直接指向 opencode 真实
+        // endpoint（integrationID=opencode），宿主照常注入官方认证。这里只换 body
+        // 里的模型名，URL 与 headers（含 authorization）原样保留。
 
         event.request = new Request(req.url, { method: req.method, headers, body: JSON.stringify(body), signal: req.signal })
 
